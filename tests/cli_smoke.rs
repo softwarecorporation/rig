@@ -97,8 +97,9 @@ fn search_path_git_ecosystem_is_honest() {
 
 #[test]
 fn add_path_non_cargo_updates_manifest() {
-    if !toolchain_ok("cc") {
-        eprintln!("skip: cc missing (rig builds the C path dep)");
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    if !toolchain_ok(&compiler) {
+        eprintln!("skip: {compiler} missing (rig builds the C path dep)");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
