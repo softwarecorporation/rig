@@ -12,13 +12,18 @@ pub fn scan_header_text(text: &str) -> Vec<ExportFn> {
     let mut seen = std::collections::BTreeSet::new();
     let stripped = strip_c_comments(text);
     let mut buf = String::new();
+    let mut linkage = false;
     for raw_line in stripped.lines() {
         // C++ linkage specs: `extern "C" {` … `}` blocks and `extern "C" int f(void);`.
-        let unlinked = raw_line
-            .replace("extern \"C\" {", "")
-            .replace("extern \"C\"{", "")
-            .replace("extern \"C\"", "");
-        let line = unlinked.trim();
+        let mut line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("extern \"C\"") {
+            linkage = true;
+            line = rest.trim_start();
+        }
+        if linkage && !line.is_empty() {
+            line = line.strip_prefix('{').unwrap_or(line).trim_start();
+            linkage = false;
+        }
         if line.is_empty() || (buf.is_empty() && line == "}") {
             continue;
         }
@@ -337,6 +342,10 @@ mod tests {
             .map(|e| e.export_name)
             .collect();
         assert_eq!(names, vec!["cxx_add", "cxx_half"]);
+        for spacing in ["", "  ", "\n", "\n\t"] {
+            let header = format!("extern \"C\"{spacing}{{\nint add(int a, int b);\n}}");
+            assert_eq!(scan_header_text(&header)[0].export_name, "add");
+        }
     }
 
     #[test]

@@ -42,15 +42,20 @@ fn xml_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// A `path:` pin as written in a manifest that lives in `manifest_dir`: kept
-/// relative (portable) when the pin is relative and the manifest sits at the
-/// project root; absolute pins and other layouts use the absolute path.
+/// Relative pins start at rig.toml, but the host resolves them from its manifest.
 fn manifest_path(ctx: &AppCtx, manifest_dir: &Path, pinned: &Path) -> String {
-    if pinned.is_relative() && manifest_dir == ctx.root {
-        pinned.display().to_string()
-    } else {
-        ctx.root.join(pinned).display().to_string()
+    if pinned.is_absolute() || manifest_dir == ctx.root {
+        return pinned.display().to_string();
     }
+    let target = ctx.root.join(pinned);
+    let mut relative = PathBuf::new();
+    for parent in manifest_dir.ancestors() {
+        if let Ok(rest) = target.strip_prefix(parent) {
+            return relative.join(rest).display().to_string();
+        }
+        relative.push("..");
+    }
+    target.display().to_string()
 }
 
 fn csharp_reference(
@@ -71,10 +76,14 @@ fn csharp_reference(
                 .find(|p| p.extension().is_some_and(|e| e == "csproj"))
                 .with_context(|| format!("no .csproj under {} for `{name}`", dir.display()))?
         };
-        let rel = proj.strip_prefix(&ctx.root).unwrap_or(&proj);
+        let pin = if Path::new(path).is_absolute() {
+            &proj
+        } else {
+            proj.strip_prefix(&ctx.root)?
+        };
         return Ok(format!(
             "    <ProjectReference Include=\"{}\" />\n",
-            xml_attr(&manifest_path(ctx, csproj_dir, rel))
+            xml_attr(&manifest_path(ctx, csproj_dir, pin))
         ));
     }
     if dep.git.is_some() || dep.url.is_some() {

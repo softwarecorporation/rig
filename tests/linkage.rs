@@ -149,6 +149,37 @@ fn hosts_reject_path_deps_they_cannot_link_instead_of_writing_stubs() {
 }
 
 #[test]
+fn csharp_project_references_preserve_pin_kind_from_nested_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::create_dir_all(root.join("vendor/Lib")).unwrap();
+    let host = root.join("app/App.csproj");
+    let library = root.join("vendor/Lib/Lib.csproj");
+    std::fs::write(&host, "<Project>\n</Project>\n").unwrap();
+    std::fs::write(&library, "<Project />").unwrap();
+    for pin in [Path::new("vendor/Lib"), library.as_path()] {
+        write_rig_toml(
+            root,
+            "csharp",
+            &format!(
+                "manifest = 'app/App.csproj'\n[dependencies.Lib]\necosystem = 'csharp'\npath = '{}'\nversion = 'path'\n",
+                pin.display()
+            ),
+        );
+        rig().current_dir(root).arg("sync").assert().success();
+        let expected = if pin.is_absolute() {
+            library.clone()
+        } else {
+            Path::new("..").join("vendor/Lib/Lib.csproj")
+        };
+        let text = std::fs::read_to_string(&host).unwrap().replace('\\', "/");
+        let expected = expected.display().to_string().replace('\\', "/");
+        assert!(text.contains(&format!("Include=\"{expected}\"")), "{text}");
+    }
+}
+
+#[test]
 fn csharp_host_registry_dep_becomes_a_package_reference() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
