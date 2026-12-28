@@ -59,6 +59,15 @@ pub fn write_csharp_bindings(
                  Marshal.PtrToStringUTF8({safe}_name()) ?? string.Empty;\n"
     ));
 
+    let diagnostic = format!("{safe}_last_panic");
+    if exports.iter().any(|e| {
+        e.export_name == diagnostic && e.kind == crate::expose::api_scan::ExportKind::Marker
+    }) {
+        body.push_str(&format!(
+            "\n    // Copy the borrowed UTF-8 message before the next call on this thread.\n    #nullable enable\n    public static string? LastPanic() => Marshal.PtrToStringUTF8({diagnostic}());\n    #nullable restore\n"
+        ));
+    }
+
     if exports.iter().any(|e| e.export_name == "sha2_hash_256") {
         body.push_str(
             "\n\
@@ -120,7 +129,8 @@ pub fn write_csharp_path_native(
     let safe = name.replace('-', "_");
     let class = format!("{}Native", to_pascal(&safe));
     let meta = crate::expose::path_native::path_native_meta_comment(name, dep, built);
-    let mut exports = crate::expose::c_header_scan::scan_headers(&built.headers);
+    let mut exports =
+        crate::expose::c_header_scan::scan_headers_for(&built.headers, &dep.ecosystem);
     if dep.ecosystem == "zig" {
         for e in crate::expose::zig_export_scan::scan_zig_sources(&built.source_root) {
             if !exports.iter().any(|x| x.export_name == e.export_name) {
@@ -210,6 +220,15 @@ mod tests {
                 is_unsafe: false,
             },
             ExportFn {
+                export_name: "sha2_last_panic".into(),
+                rust_callee: None,
+                params: vec![],
+                ret: FfiType::ConstCChar,
+                ret_adapt: Default::default(),
+                kind: ExportKind::Marker,
+                is_unsafe: false,
+            },
+            ExportFn {
                 export_name: "sha2_hash_256".into(),
                 rust_callee: None,
                 params: vec![
@@ -247,6 +266,10 @@ mod tests {
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(text.contains("DllImport(\"sha2_ffi\""));
         assert!(text.contains("sha2_abi_version"));
+        for marker in ["version", "name", "last_panic"] {
+            assert!(text.contains(&format!("extern IntPtr sha2_{marker}()")));
+            assert!(text.contains(&format!("Marshal.PtrToStringUTF8(sha2_{marker}())")));
+        }
         assert!(text.contains("sha2_hash_256"));
         assert!(text.contains("Hash256"));
     }

@@ -8,44 +8,41 @@ use std::path::{Path, PathBuf};
 
 /// Scan header text for `ret name(args);` style prototypes.
 pub fn scan_header_text(text: &str) -> Vec<ExportFn> {
+    scan_declarations(text, None)
+}
+
+fn scan_declarations(text: &str, cpp: Option<bool>) -> Vec<ExportFn> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let stripped = strip_c_comments(text);
-    let mut buf = String::new();
-    let mut linkage = false;
-    for raw_line in stripped.lines() {
-        // C++ linkage specs: `extern "C" {` … `}` blocks and `extern "C" int f(void);`.
-        let mut line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("extern \"C\"") {
-            linkage = true;
-            line = rest.trim_start();
-        }
-        if linkage && !line.is_empty() {
-            line = line.strip_prefix('{').unwrap_or(line).trim_start();
-            linkage = false;
-        }
-        if line.is_empty() || (buf.is_empty() && line == "}") {
-            continue;
-        }
-        if buf.is_empty() && line.starts_with('#') {
-            continue;
-        }
-        if !buf.is_empty() {
-            buf.push(' ');
-        }
-        buf.push_str(line);
-        if buf.contains(';') {
-            let stmt = std::mem::take(&mut buf);
-            for part in stmt.split(';') {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                if let Some(export) = parse_prototype_line(part)
-                    && seen.insert(export.export_name.clone())
-                {
-                    out.push(export);
-                }
+    let declarations = stripped
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cpp = cpp.unwrap_or_else(|| declarations.contains("extern \"C\""));
+    // C++ linkage specs: `extern "C" {` … `}` blocks and `extern "C" int f(void);`.
+    // Other braces (e.g. function bodies and classes) are not export scopes.
+    let mut scopes = Vec::new();
+    for part in declarations.split_inclusive(['{', '}', ';']) {
+        if let Some(head) = part.strip_suffix('{') {
+            scopes.push(head.trim() == "extern \"C\"");
+        } else if part.ends_with('}') {
+            scopes.pop();
+        } else if let Some(stmt) = part.strip_suffix(';') {
+            let stmt = stmt.trim();
+            let prototype = if let Some(rest) = stmt.strip_prefix("extern \"C\"") {
+                rest.trim_start()
+            } else if scopes.last().copied().unwrap_or(!cpp) {
+                stmt
+            } else {
+                continue;
+            };
+            if let Some(export) = parse_prototype_line(prototype)
+                && seen.insert(export.export_name.clone())
+            {
+                out.push(export);
             }
         }
     }
@@ -53,13 +50,25 @@ pub fn scan_header_text(text: &str) -> Vec<ExportFn> {
 }
 
 pub fn scan_headers(paths: &[PathBuf]) -> Vec<ExportFn> {
+    scan_paths(paths, None)
+}
+
+pub(super) fn scan_headers_for(paths: &[PathBuf], ecosystem: &str) -> Vec<ExportFn> {
+    scan_paths(paths, Some(ecosystem == "cpp"))
+}
+
+fn scan_paths(paths: &[PathBuf], cpp: Option<bool>) -> Vec<ExportFn> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for p in paths {
         let Ok(text) = std::fs::read_to_string(p) else {
             continue;
         };
-        for e in scan_header_text(&text) {
+        let language = match p.extension().and_then(|s| s.to_str()) {
+            Some("hpp" | "hxx" | "hh") => Some(true),
+            _ => cpp,
+        };
+        for e in scan_declarations(&text, language) {
             if seen.insert(e.export_name.clone()) {
                 out.push(e);
             }
@@ -96,12 +105,15 @@ fn strip_c_comments(text: &str) -> String {
 
 fn parse_prototype_line(line: &str) -> Option<ExportFn> {
     let mut owned = line.trim().trim_end_matches(';').trim().to_string();
-    if owned.contains('{') || owned.contains('=') || owned.contains("typedef") {
+    if owned.contains('{')
+        || owned.contains('=')
+        || owned.contains("typedef")
+        || owned.split_whitespace().any(|word| word == "static")
+    {
         return None;
     }
     for prefix in [
         "extern ",
-        "static ",
         "inline ",
         "__inline ",
         "__inline__ ",
@@ -214,12 +226,12 @@ fn parse_c_params(args_raw: &str) -> Option<Vec<Param>> {
         if part.is_empty() {
             continue;
         }
-        let (ty_raw, name) = if let Some((ty, n)) = split_ret_name(part) {
-            (ty.to_string(), n.to_string())
+        let (ty, name) = if let Some(ty) = parse_c_type(part) {
+            (ty, format!("arg{idx}"))
         } else {
-            (part.to_string(), format!("arg{idx}"))
+            let (ty, n) = split_ret_name(part)?;
+            (parse_c_type(ty)?, n.to_string())
         };
-        let ty = parse_c_type(&ty_raw)?;
         let name = match name.as_str() {
             "type" | "in" | "out" | "string" | "mod" | "fn" | "let" | "pub" => format!("{name}_"),
             _ => name,
@@ -310,9 +322,8 @@ fn parse_c_base(base: &str) -> Option<FfiType> {
         "ptrdiff_t" | "ssize_t" => FfiType::Isize,
         "float" => FfiType::F32,
         "double" => FfiType::F64,
-        // pragmatic LP64 default for binders
-        "long" | "long int" | "signed long" => FfiType::Isize,
-        "unsigned long" => FfiType::Usize,
+        "long" | "long int" | "signed long" | "signed long int" => FfiType::CLong,
+        "unsigned long" | "unsigned long int" => FfiType::CULong,
         _ => return None,
     })
 }
@@ -333,6 +344,30 @@ pub fn headers_under(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpp_requires_c_linkage_even_in_h_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("a.h"), dir.path().join("b.hpp")];
+        std::fs::write(
+            &paths[0],
+            r#"
+            int before(); extern "C" { int c_api();
+                extern "C++" { int inner(); } int also_c(); }
+            int cpp_only(); extern "C" int single(); int after();
+        "#,
+        )
+        .unwrap();
+        std::fs::write(&paths[1], "int only_cpp();").unwrap();
+        let exports = scan_headers_for(&paths, "cpp");
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["c_api", "also_c", "single"]);
+        std::fs::write(&paths[0], "int plain(); static int local();").unwrap();
+        assert!(scan_headers_for(&paths, "cpp").is_empty());
+        let c = scan_headers_for(&paths, "c");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].export_name, "plain");
+    }
 
     #[test]
     fn scans_prototypes_inside_extern_c_blocks() {

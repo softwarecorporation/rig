@@ -3,7 +3,7 @@
 //! `dependencies` in `dub.json` / `dub.sdl`. Path pins become a
 //! `<ProjectReference>` / dub `path` dependency.
 
-use crate::manifest::Dependency;
+use crate::manifest::{Dependency, lock};
 use crate::util::AppCtx;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,19 @@ fn manifest_path(ctx: &AppCtx, manifest_dir: &Path, pinned: &Path) -> String {
     if pinned.is_absolute() || manifest_dir == ctx.root {
         return pinned.display().to_string();
     }
-    let target = ctx.root.join(pinned);
+    let normalize = |path: &Path| {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            if component == std::path::Component::ParentDir {
+                out.pop();
+            } else {
+                out.push(component);
+            }
+        }
+        out
+    };
+    let target = normalize(&ctx.root.join(pinned));
+    let manifest_dir = normalize(manifest_dir);
     let mut relative = PathBuf::new();
     for parent in manifest_dir.ancestors() {
         if let Ok(rest) = target.strip_prefix(parent) {
@@ -97,42 +109,56 @@ fn csharp_reference(
         .filter(|v| !matches!(*v, "*" | "path" | "git"))
         .with_context(|| format!("C# dependency `{name}` has no pinned version"))?;
     Ok(format!(
-        "    <PackageReference Include=\"{}\" Version=\"{}\" />\n",
+        "    <PackageReference Include=\"{}\" Version=\"[{}]\" />\n",
         xml_attr(name),
         xml_attr(ver)
     ))
+}
+
+// resync_all doesn't dispatch to this writer when the last pin is disabled.
+pub(crate) fn clear_disabled_csproj(ctx: &AppCtx) -> Result<()> {
+    if !ctx
+        .manifest
+        .dependencies
+        .values()
+        .any(|d| ctx.manifest.expose.enabled && d.expose && d.ecosystem == "csharp")
+        && host_csproj(ctx).is_ok_and(|p| p.is_file())
+    {
+        sync_csproj(ctx)?;
+    }
+    Ok(())
 }
 
 /// Regenerate rig's `<ItemGroup>` in the host `.csproj` from every `csharp`
 /// dependency in rig.toml (removing it when there are none).
 pub fn sync_csproj(ctx: &AppCtx) -> Result<PathBuf> {
     let csproj = host_csproj(ctx)?;
-    let text =
-        std::fs::read_to_string(&csproj).with_context(|| format!("read {}", csproj.display()))?;
+    let text = lock::read(&csproj).with_context(|| format!("read {}", csproj.display()))?;
     let mut items = String::new();
     for (name, dep) in &ctx.manifest.dependencies {
-        if dep.ecosystem == "csharp" {
+        if ctx.manifest.expose.enabled && dep.expose && dep.ecosystem == "csharp" {
             let dir = csproj.parent().unwrap_or(&ctx.root).to_path_buf();
             items.push_str(&csharp_reference(ctx, &dir, name, dep)?);
         }
     }
-    let mut body = match (text.find(CSPROJ_BEGIN), text.find(CSPROJ_END)) {
-        (Some(b), Some(e)) if e > b => format!("{}{}", &text[..b], &text[e + CSPROJ_END.len()..]),
-        _ => text.clone(),
-    };
+    let mut body = crate::util::edit::strip_blocks(&text, CSPROJ_BEGIN, CSPROJ_END, false);
     if !items.is_empty() {
         let at = body
             .rfind("</Project>")
             .with_context(|| format!("{} has no </Project>", csproj.display()))?;
-        body.insert_str(
-            at,
-            &format!(
-                "{CSPROJ_BEGIN}  <ItemGroup Label=\"rig\">\n{items}  </ItemGroup>\n{CSPROJ_END}"
-            ),
+        let mut block = format!(
+            "{CSPROJ_BEGIN}  <ItemGroup Label=\"rig\">\n{items}  </ItemGroup>\n{CSPROJ_END}"
         );
+        if !body[..at].ends_with('\n') {
+            block.insert(0, '\n');
+        }
+        if text.contains("\r\n") {
+            block = block.replace('\n', "\r\n");
+        }
+        body.insert_str(at, &block);
     }
     if body != text {
-        std::fs::write(&csproj, body)?;
+        lock::write(&csproj, body)?;
     }
     Ok(csproj)
 }
@@ -163,60 +189,102 @@ enum DubDep {
 /// Add (`Some`) or remove (`None`) one dependency in the host `dub.json` / `dub.sdl`.
 fn set_dub_dep(root: &Path, name: &str, value: Option<DubDep>) -> Result<PathBuf> {
     let json = root.join("dub.json");
-    if json.is_file() {
-        let text = std::fs::read_to_string(&json)?;
+    let sdl = root.join("dub.sdl");
+    let is_json = json.is_file();
+    let path = if is_json { &json } else { &sdl };
+    // Only an unchanged value we wrote can be replaced or removed. In particular,
+    // a matching pin in rig.toml isn't evidence of ownership of a host entry.
+    let record = root.join(if is_json {
+        ".rig/dub-json.json"
+    } else {
+        ".rig/dub-sdl.json"
+    });
+    let mut owned: std::collections::BTreeMap<String, serde_json::Value> = match lock::read(&record)
+    {
+        Ok(text) => serde_json::from_str(&text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let previous = owned.remove(name);
+    if value.is_none() && previous.is_none() {
+        return Ok(path.clone());
+    }
+    let text = lock::read(path).with_context(|| format!("read {}", path.display()))?;
+    let out;
+    if is_json {
         let mut doc: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("parse {}", json.display()))?;
         let obj = doc.as_object_mut().context("dub.json is not an object")?;
-        match value {
-            Some(v) => {
-                let deps = obj
-                    .entry("dependencies")
-                    .or_insert_with(|| serde_json::json!({}))
-                    .as_object_mut()
-                    .context("dub.json dependencies is not an object")?;
-                deps.insert(
-                    name.to_string(),
-                    match v {
-                        DubDep::Version(v) => serde_json::Value::String(v),
-                        DubDep::Path(p) => serde_json::json!({ "path": p }),
-                    },
-                );
-            }
-            None => {
-                if let Some(deps) = obj.get_mut("dependencies").and_then(|d| d.as_object_mut()) {
-                    deps.remove(name);
-                }
-            }
+        let deps = obj
+            .entry("dependencies")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .context("dub.json dependencies is not an object")?;
+        let changed = deps.get(name) != previous.as_ref();
+        if changed && value.is_some() && deps.contains_key(name) {
+            bail!("dub.json dependency `{name}` is not managed by rig");
         }
-        let out = serde_json::to_string_pretty(&doc)? + "\n";
-        if out != text {
-            std::fs::write(&json, out)?;
+        if changed && value.is_none() {
+            out = text.clone();
+        } else {
+            if let Some(v) = value {
+                let entry = match v {
+                    DubDep::Version(v) => serde_json::Value::String(v),
+                    DubDep::Path(p) => serde_json::json!({ "path": p }),
+                };
+                owned.insert(name.into(), entry.clone());
+                deps.insert(name.into(), entry);
+            } else {
+                deps.remove(name);
+            }
+            out = serde_json::to_string_pretty(&doc)? + "\n";
         }
-        return Ok(json);
-    }
-    let sdl = root.join("dub.sdl");
-    if sdl.is_file() {
-        let text = std::fs::read_to_string(&sdl)?;
-        let prefix = format!("dependency \"{name}\"");
-        let mut lines: Vec<String> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with(&prefix))
-            .map(str::to_string)
-            .collect();
+    } else {
+        let quoted = serde_json::to_string(name)?;
+        let prefix = format!("dependency {quoted} ");
+        let mut body = String::new();
+        for line in text.split_inclusive('\n') {
+            let content = line.trim_end_matches(['\r', '\n']);
+            if content.starts_with(&prefix)
+                && previous.as_ref().and_then(|v| v.as_str()) == Some(content)
+            {
+                continue;
+            }
+            if value.is_some()
+                && content
+                    .trim_start()
+                    .strip_prefix("dependency")
+                    .is_some_and(|rest| rest.trim_start().starts_with(&quoted))
+            {
+                bail!("dub.sdl dependency `{name}` is not managed by rig");
+            }
+            body.push_str(line);
+        }
         if let Some(v) = value {
-            lines.push(match v {
-                DubDep::Version(v) => format!("{prefix} version=\"{v}\""),
-                DubDep::Path(p) => format!("{prefix} path=\"{p}\""),
-            });
+            let (field, val) = match v {
+                DubDep::Version(v) => ("version", v),
+                DubDep::Path(p) => ("path", p),
+            };
+            let entry = format!(
+                "dependency {quoted} {field}={}",
+                serde_json::to_string(&val)?
+            );
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push_str(newline);
+            }
+            body.push_str(&entry);
+            body.push_str(newline);
+            owned.insert(name.into(), entry.into());
         }
-        let out = lines.join("\n") + "\n";
-        if out != text {
-            std::fs::write(&sdl, out)?;
-        }
-        return Ok(sdl);
+        out = body;
     }
-    bail!("no dub.json or dub.sdl in {}", root.display())
+    crate::util::ensure_parent(&record)?;
+    lock::write(&record, serde_json::to_string_pretty(&owned)? + "\n")?;
+    if out != text {
+        lock::write(path, out)?;
+    }
+    Ok(path.clone())
 }
 
 pub fn add_dub_dep(ctx: &AppCtx, name: &str, dep: &Dependency) -> Result<PathBuf> {

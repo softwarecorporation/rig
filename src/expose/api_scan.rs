@@ -31,6 +31,8 @@ pub enum FfiType {
     I32,
     I64,
     Isize,
+    CLong,
+    CULong,
     F32,
     F64,
     Bool,
@@ -46,6 +48,8 @@ pub enum FfiType {
 impl FfiType {
     pub fn rust_ty(&self) -> String {
         match self {
+            Self::CLong => "core::ffi::c_long".into(),
+            Self::CULong => "core::ffi::c_ulong".into(),
             Self::Void => "()".into(),
             Self::U8 => "u8".into(),
             Self::U16 => "u16".into(),
@@ -71,6 +75,8 @@ impl FfiType {
 
     pub fn c_ty(&self) -> String {
         match self {
+            Self::CLong => "long".into(),
+            Self::CULong => "unsigned long".into(),
             Self::Void => "void".into(),
             Self::U8 => "uint8_t".into(),
             Self::U16 => "uint16_t".into(),
@@ -108,6 +114,8 @@ impl FfiType {
 
     pub fn zig_ty(&self) -> String {
         match self {
+            Self::CLong => "c_long".into(),
+            Self::CULong => "c_ulong".into(),
             Self::Void => "void".into(),
             Self::U8 => "u8".into(),
             Self::U16 => "u16".into(),
@@ -133,6 +141,8 @@ impl FfiType {
 
     pub fn nim_ty(&self) -> String {
         match self {
+            Self::CLong => "clong".into(),
+            Self::CULong => "culong".into(),
             Self::Void => "".into(),
             Self::U8 => "uint8".into(),
             Self::U16 => "uint16".into(),
@@ -155,6 +165,8 @@ impl FfiType {
 
     pub fn csharp_ty(&self) -> String {
         match self {
+            Self::CLong => "CLong".into(),
+            Self::CULong => "CULong".into(),
             Self::Void => "void".into(),
             Self::U8 => "byte".into(),
             Self::U16 => "ushort".into(),
@@ -179,6 +191,8 @@ impl FfiType {
 
     pub fn d_ty(&self) -> String {
         match self {
+            Self::CLong => "core.stdc.config.c_long".into(),
+            Self::CULong => "core.stdc.config.c_ulong".into(),
             Self::Void => "void".into(),
             Self::U8 => "ubyte".into(),
             Self::U16 => "ushort".into(),
@@ -202,8 +216,21 @@ impl FfiType {
         }
     }
 
+    // V and Hare have no built-in C long alias. These binders target the
+    // native library built on this host.
+    fn native_long(unsigned: bool) -> Self {
+        match (size_of::<core::ffi::c_long>(), unsigned) {
+            (4, false) => Self::I32,
+            (4, true) => Self::U32,
+            (_, false) => Self::I64,
+            (_, true) => Self::U64,
+        }
+    }
+
     pub fn v_ty(&self) -> String {
         match self {
+            Self::CLong => Self::native_long(false).v_ty(),
+            Self::CULong => Self::native_long(true).v_ty(),
             Self::Void => "".into(),
             Self::U8 => "u8".into(),
             Self::U16 => "u16".into(),
@@ -226,6 +253,8 @@ impl FfiType {
 
     pub fn odin_ty(&self) -> String {
         match self {
+            Self::CLong => "c.long".into(),
+            Self::CULong => "c.ulong".into(),
             Self::Void => "".into(),
             Self::U8 => "u8".into(),
             Self::U16 => "u16".into(),
@@ -251,6 +280,8 @@ impl FfiType {
 
     pub fn hare_ty(&self) -> String {
         match self {
+            Self::CLong => Self::native_long(false).hare_ty(),
+            Self::CULong => Self::native_long(true).hare_ty(),
             Self::Void => "void".into(),
             Self::U8 => "u8".into(),
             Self::U16 => "u16".into(),

@@ -315,7 +315,10 @@ fn build_generic_surface(
     // Marker symbols are defined by the façade itself; an upstream fn that
     // auto-wraps to the same name (e.g. `pub fn last_panic`) would clash.
     let before = wraps.len();
-    wraps.retain(|w| !exports.iter().any(|m| m.export_name == w.export_name));
+    wraps.retain(|w| {
+        !matches!(w.export_name.as_str(), "rig_guard" | "RIG_LAST_PANIC")
+            && !exports.iter().any(|m| m.export_name == w.export_name)
+    });
     scan.skipped_unfriendly += before - wraps.len();
     exports.extend(wraps);
     let note = scan_note(&scan);
@@ -625,6 +628,11 @@ fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
                 .map(|s| s.to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "panic".to_string());
+            // A panic_any payload may itself panic on Drop. Never run another
+            // untrusted destructor on the secondary payload.
+            if let Err(secondary) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {{
+                std::mem::forget(secondary);
+            }}
             let msg = std::ffi::CString::new(msg.replace('\0', " ")).unwrap_or_default();
             RIG_LAST_PANIC.with(|p| *p.borrow_mut() = Some(msg));
             fallback
@@ -1374,6 +1382,25 @@ mod tests {
         let exports = base64_exports();
         assert!(exports.iter().any(|e| e.export_name == "base64_encode"));
         assert!(exports.iter().any(|e| e.export_name == "base64_decode"));
+    }
+
+    #[test]
+    fn auto_wrap_reserves_panic_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'rig'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn guard() {} pub fn last_panic() {} pub fn ok(rig_guard: i32) -> i32 { rig_guard }").unwrap();
+        let (lib, _, exports, _) =
+            build_generic_surface("rig", "1.0.0", Some(root), root, "rig_ffi", root, None).unwrap();
+        assert!(!exports.iter().any(|e| e.export_name == "rig_guard"));
+        assert_eq!(lib.matches("fn rig_last_panic(").count(), 1);
+        assert!(lib.contains("fn rig_ok("));
+        assert!(lib.contains("self::rig_guard("));
     }
 
     #[test]

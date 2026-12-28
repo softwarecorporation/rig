@@ -1,3 +1,4 @@
+use crate::manifest::lock;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -8,7 +9,7 @@ pub fn ensure_rust_mod_decl(root: &Path) -> Result<()> {
         if !path.is_file() {
             continue;
         }
-        let text = std::fs::read_to_string(&path)?;
+        let text = lock::read(&path)?;
         if text.contains("mod rig_bindings") || text.contains("pub mod rig_bindings") {
             return Ok(());
         }
@@ -34,7 +35,7 @@ pub fn ensure_rust_mod_decl(root: &Path) -> Result<()> {
         } else {
             format!("{decl}{text}")
         };
-        std::fs::write(&path, new_text).with_context(|| format!("update {}", path.display()))?;
+        lock::write(&path, new_text).with_context(|| format!("update {}", path.display()))?;
         return Ok(());
     }
     Ok(())
@@ -49,8 +50,7 @@ pub fn cargo_add_dep(
     features: Option<&[String]>,
     default_features: Option<bool>,
 ) -> Result<()> {
-    let text = std::fs::read_to_string(cargo_toml)
-        .with_context(|| format!("read {}", cargo_toml.display()))?;
+    let text = lock::read(cargo_toml).with_context(|| format!("read {}", cargo_toml.display()))?;
     let mut doc: toml_edit::DocumentMut = text.parse().context("parse Cargo.toml")?;
     let deps = doc
         .entry("dependencies")
@@ -96,7 +96,7 @@ pub fn cargo_add_dep(
         deps[name] = toml_edit::value(version);
     }
 
-    std::fs::write(cargo_toml, doc.to_string())
+    lock::write(cargo_toml, doc.to_string())
         .with_context(|| format!("write {}", cargo_toml.display()))?;
     Ok(())
 }
@@ -105,14 +105,14 @@ pub fn cargo_remove_dep(cargo_toml: &Path, name: &str) -> Result<bool> {
     if !cargo_toml.is_file() {
         return Ok(false);
     }
-    let text = std::fs::read_to_string(cargo_toml)?;
+    let text = lock::read(cargo_toml)?;
     let mut doc: toml_edit::DocumentMut = text.parse()?;
     let Some(deps) = doc.get_mut("dependencies").and_then(|i| i.as_table_mut()) else {
         return Ok(false);
     };
     let removed = deps.remove(name).is_some();
     if removed {
-        std::fs::write(cargo_toml, doc.to_string())?;
+        lock::write(cargo_toml, doc.to_string())?;
     }
     Ok(removed)
 }
@@ -130,10 +130,10 @@ pub fn patch_build_zig_link(
 ) -> Result<()> {
     let begin = format!("// rig-expose-begin:{pkg}");
     let end = format!("// rig-expose-end:{pkg}");
-    let mut text = if build_zig.is_file() {
-        std::fs::read_to_string(build_zig)?
-    } else {
-        String::new()
+    let mut text = match lock::read(build_zig) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
     };
 
     // Migrate legacy single unscoped region once (first multi-pkg sync).
@@ -189,14 +189,14 @@ pub fn patch_build_zig_link(
         text.push('\n');
         text.push_str(&block);
     }
-    std::fs::write(build_zig, text)?;
+    lock::write(build_zig, text)?;
     Ok(())
 }
 
 /// The package's build script: `[package] build = "…"`, else `build.rs`.
 /// `None` when the manifest sets `build = false`.
 fn build_script_path(root: &Path) -> Result<Option<std::path::PathBuf>> {
-    let cargo = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let cargo = lock::read(&root.join("Cargo.toml")).unwrap_or_default();
     let doc: toml::Table = cargo.parse().unwrap_or_default();
     match doc.get("package").and_then(|p| p.get("build")) {
         Some(toml::Value::String(s)) => Ok(Some(root.join(s))),
@@ -222,9 +222,13 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
              (add `cargo:rustc-link-search=native={native_rel}` yourself or enable build.rs)"
         );
     };
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        "// Build script — rig manages the rig-link blocks.\nfn main() {\n}\n".into()
-    });
+    let text = match lock::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            "// Build script — rig manages the rig-link blocks.\nfn main() {\n}\n".into()
+        }
+        Err(e) => return Err(e.into()),
+    };
     let text = strip_build_rs_link(&text, name);
     let Some(main_at) = text.find("fn main() {") else {
         anyhow::bail!(
@@ -240,8 +244,13 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
         "{begin}    {{\n        let dir = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"{rel}\");\n        println!(\"cargo:rustc-link-search=native={{}}\", dir.display());\n        if std::env::var_os(\"CARGO_CFG_UNIX\").is_some() {{\n            println!(\"cargo:rustc-link-arg=-Wl,-rpath,{{}}\", dir.display());\n        }}\n    }}\n{end}"
     );
     let mut out = text;
+    let block = if out.contains("\r\n") {
+        block.replace('\n', "\r\n")
+    } else {
+        block
+    };
     out.insert_str(insert_at, &block);
-    std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+    lock::write(&path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -250,22 +259,49 @@ pub fn unpatch_build_rs_link(root: &Path, name: &str) -> Result<()> {
     let Some(path) = build_script_path(root)? else {
         return Ok(());
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(());
+    let text = match lock::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
     let stripped = strip_build_rs_link(&text, name);
     if stripped != text {
-        std::fs::write(&path, stripped)?;
+        lock::write(&path, stripped)?;
     }
     Ok(())
 }
 
 fn strip_build_rs_link(text: &str, name: &str) -> String {
     let (begin, end) = build_rs_markers(name);
-    match (text.find(&begin), text.find(&end)) {
-        (Some(b), Some(e)) if e > b => format!("{}{}", &text[..b], &text[e + end.len()..]),
-        _ => text.to_string(),
+    strip_blocks(text, &begin, &end, true)
+}
+
+pub(crate) fn strip_blocks(text: &str, begin: &str, end: &str, leading_newline: bool) -> String {
+    let mut body = String::new();
+    let mut offset = 0;
+    let mut start = None;
+    let mut keep = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == begin.trim() {
+            start = Some(offset);
+        } else if line.trim() == end.trim()
+            && let Some(at) = start.take()
+        {
+            let prefix = &text[keep..at];
+            body.push_str(if leading_newline {
+                prefix
+                    .strip_suffix("\r\n")
+                    .or_else(|| prefix.strip_suffix('\n'))
+                    .unwrap_or(prefix)
+            } else {
+                prefix
+            });
+            keep = offset + line.len();
+        }
+        offset += line.len();
     }
+    body.push_str(&text[keep..]);
+    body
 }
 
 #[cfg(test)]
@@ -296,6 +332,27 @@ mod tests {
         );
     }
     use std::fs;
+
+    #[test]
+    fn build_rs_crlf_round_trip_preserves_unrelated_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.rs");
+        let original =
+            "fn main() {\r\n    // rig-link-begin:foobar\r\n    // rig-link-end:foobar\r\n}\r\n";
+        fs::write(&path, original).unwrap();
+        for _ in 0..2 {
+            patch_build_rs_link(dir.path(), "foo", "target/rig/foo").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .matches("rig-link-begin:foo\r\n")
+                .count(),
+            1
+        );
+        unpatch_build_rs_link(dir.path(), "foo").unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
 
     #[test]
     fn patch_build_zig_accumulates_packages() {

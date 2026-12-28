@@ -35,7 +35,7 @@ pub fn load_manifest(path: &Path) -> Result<Manifest> {
 pub fn save_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
     let text = toml::to_string_pretty(manifest).context("serialize rig.toml")?;
     let header = "# rig.toml — project-local native dependency manifest\n";
-    std::fs::write(path, format!("{header}{text}"))
+    lock::write(path, format!("{header}{text}"))
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }

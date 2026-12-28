@@ -30,12 +30,21 @@ fn write_flat_c_lib(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
         dir.join("flatlib.h"),
-        "#pragma once\nint flatlib_add(int a, int b);\n",
+        concat!(
+            "#pragma once\nint flatlib_add(int a, int b);\n",
+            "long match(unsigned long async, const long *self);\n",
+            "unsigned long self(long gen, unsigned long);\n",
+            "void reserved(int crate, int super, int Self, int type, int type_, int _);\n",
+        ),
     )
     .unwrap();
     std::fs::write(
         dir.join("flatlib.c"),
-        "#include \"flatlib.h\"\nint flatlib_add(int a, int b) { return a + b; }\n",
+        concat!(
+            "#include \"flatlib.h\"\nint flatlib_add(int a, int b) { return a + b; }\n",
+            "long match(unsigned long async, const long *self) { return async + *self; }\n",
+            "unsigned long self(long gen, unsigned long x) { return gen + x; }\n",
+        ),
     )
     .unwrap();
 }
@@ -66,7 +75,14 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(
         root.join("src/main.rs"),
-        "fn main() { println!(\"sum={}\", unsafe { rig_bindings::flatlib::flatlib_add(2, 40) }); }\n",
+        r#"fn main() {
+            use rig_bindings::flatlib::*;
+            unsafe {
+                assert_eq!(r#match(2, &40), 42);
+                assert_eq!(self_(2, 40), 42);
+                println!("sum={}", flatlib_add(2, 40));
+            }
+        }"#,
     )
     .unwrap();
     write_flat_c_lib(&root.join("vendor/flatlib"));
@@ -79,6 +95,8 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
         .success();
 
     let binding = std::fs::read_to_string(root.join("src/rig_bindings/flatlib.rs")).unwrap();
+    assert!(binding.contains("r#match(r#async: core::ffi::c_ulong, self_: *const core::ffi::c_long) -> core::ffi::c_long"), "{binding}");
+    assert!(binding.contains("#[link_name = \"self\"]"), "{binding}");
     assert!(
         !binding.contains("RIG_LOAD_PATH"),
         "string stub:\n{binding}"
@@ -99,12 +117,28 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "sum=42");
 
+    let manifest = root.join("rig.toml");
+    let mut doc: toml::Value = std::fs::read_to_string(&manifest).unwrap().parse().unwrap();
+    doc["dependencies"]["flatlib"]["expose_opts"]["native"] = "shared".into();
+    std::fs::write(manifest, toml::to_string(&doc).unwrap()).unwrap();
+    rig().current_dir(root).arg("sync").assert().success();
+    let shared = root.join("shared");
+    let lib = shared.join(format!(
+        "{}flatlib_native{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    assert!(lib.is_file());
+    std::fs::write(shared.join("other"), "keep").unwrap();
+
     // Removing the dep removes the link wiring too.
     rig()
         .current_dir(root)
         .args(["rm", "flatlib"])
         .assert()
         .success();
+    assert!(!lib.exists());
+    assert!(shared.join("other").exists());
     let build_rs = std::fs::read_to_string(root.join("build.rs")).unwrap_or_default();
     assert!(!build_rs.contains("flatlib"), "{build_rs}");
 }
@@ -191,18 +225,20 @@ fn csharp_host_registry_dep_becomes_a_package_reference() {
     write_rig_toml(
         root,
         "csharp",
-        "[dependencies.\"Newtonsoft.Json\"]\necosystem = \"csharp\"\nversion = \"13.0.3\"\nexpose = true\n",
+        "[dependencies.\"Newtonsoft.Json\"]\necosystem = \"csharp\"\nversion = \"13.0.3\"\nexpose = true\n[dependencies.disabled]\necosystem = 'csharp'\nexpose = false\n",
     );
     rig().current_dir(root).arg("sync").assert().success();
     let csproj = std::fs::read_to_string(root.join("App.csproj")).unwrap();
     assert!(
-        csproj.contains("<PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />"),
+        csproj.contains("<PackageReference Include=\"Newtonsoft.Json\" Version=\"[13.0.3]\" />"),
         "{csproj}"
     );
     assert!(csproj.trim_end().ends_with("</Project>"), "{csproj}");
-    // Idempotent.
+    // Idempotent even after checkout with CRLF line endings.
+    std::fs::write(root.join("App.csproj"), csproj.replace('\n', "\r\n")).unwrap();
     rig().current_dir(root).arg("sync").assert().success();
     let again = std::fs::read_to_string(root.join("App.csproj")).unwrap();
+    assert_eq!(again, csproj.replace('\n', "\r\n"));
     assert_eq!(again.matches("PackageReference").count(), 1, "{again}");
 
     rig()
@@ -286,7 +322,14 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
     .unwrap();
     std::fs::write(
         boom.join("src/lib.rs"),
-        "pub fn div(a: i32, b: i32) -> i32 { if b == 0 { panic!(\"divide by zero\") } a / b }\n",
+        r#"
+        pub fn div(a: i32, b: i32) -> i32 { if b == 0 { panic!("divide by zero") } a / b }
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) { std::panic::panic_any(Bomb); }
+        }
+        pub fn explode() -> i32 { std::panic::panic_any(Bomb) }
+        "#,
     )
     .unwrap();
 
@@ -308,6 +351,8 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
             "  int bad = boom_div(1, 0);\n",
             "  const char *after_bad = boom_last_panic();\n",
             "  printf(\"%d %d|%s|%s\\n\", ok, bad, after_ok ? after_ok : \"(null)\", after_bad ? after_bad : \"(null)\");\n",
+            "  if (boom_explode() != 0 || !boom_last_panic()) return 1;\n",
+            "  if (boom_div(10, 2) != 5 || boom_last_panic()) return 2;\n",
             "  return 0;\n}\n"
         ),
     )

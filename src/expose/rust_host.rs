@@ -2,6 +2,7 @@ use crate::expose::api_scan::FfiType;
 use crate::expose::path_native::PathNativeBuild;
 use crate::manifest::Dependency;
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub fn write_rust_reexport(out: &Path, name: &str, dep: &Dependency) -> Result<()> {
@@ -30,6 +31,21 @@ pub fn rig_equilibrium_hint_{crate_ident}() -> &'static str {{
     Ok(())
 }
 
+fn rust_ident(name: &str, used: &mut BTreeSet<String>) -> String {
+    let mut ident = if name != "gen" && syn::parse_str::<syn::Ident>(name).is_ok() {
+        name.to_owned()
+    } else if syn::parse_str::<syn::Ident>(&format!("r#{name}")).is_ok() {
+        format!("r#{name}")
+    } else {
+        // `self`, `Self`, `super`, `crate` and `_` cannot be raw identifiers.
+        format!("{name}_")
+    };
+    while !used.insert(ident.clone()) {
+        ident.push('_');
+    }
+    ident
+}
+
 /// Rust binder for a path/git native library rig built into `built.native_dir`:
 /// `#[link]` + `extern "C"` declarations for the discovered C prototypes.
 /// The link search path and rpath come from rig's block in `build.rs`.
@@ -39,7 +55,8 @@ pub fn write_rust_path_native(
     dep: &Dependency,
     built: &PathNativeBuild,
 ) -> Result<()> {
-    let mut exports = crate::expose::c_header_scan::scan_headers(&built.headers);
+    let mut exports =
+        crate::expose::c_header_scan::scan_headers_for(&built.headers, &dep.ecosystem);
     if dep.ecosystem == "zig" || built.source_root.join("root.zig").is_file() {
         for e in crate::expose::zig_export_scan::scan_zig_sources(&built.source_root) {
             if !exports.iter().any(|x| x.export_name == e.export_name) {
@@ -48,11 +65,17 @@ pub fn write_rust_path_native(
         }
     }
     let mut decls = String::new();
+    let mut symbols = BTreeSet::new();
     for e in &exports {
+        let symbol = rust_ident(&e.export_name, &mut symbols);
+        if symbol.trim_start_matches("r#") != e.export_name {
+            decls.push_str(&format!("    #[link_name = {:?}]\n", e.export_name));
+        }
+        let mut names = BTreeSet::new();
         let params = e
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.rust_ty()))
+            .map(|p| format!("{}: {}", rust_ident(&p.name, &mut names), p.ty.rust_ty()))
             .collect::<Vec<_>>()
             .join(", ");
         let ret = if e.ret == FfiType::Void {
@@ -60,7 +83,7 @@ pub fn write_rust_path_native(
         } else {
             format!(" -> {}", e.ret.rust_ty())
         };
-        decls.push_str(&format!("    pub fn {}({params}){ret};\n", e.export_name));
+        decls.push_str(&format!("    pub fn {symbol}({params}){ret};\n"));
     }
     if decls.is_empty() {
         decls.push_str(

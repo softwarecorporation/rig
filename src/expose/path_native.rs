@@ -219,7 +219,7 @@ fn checkout_rev(repo: &Path, rev: &str) -> Result<()> {
     Ok(())
 }
 
-fn shared_lib_path(dir: &Path, lib_name: &str) -> PathBuf {
+pub(super) fn shared_lib_path(dir: &Path, lib_name: &str) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         dir.join(format!("{lib_name}.dll"))
@@ -899,7 +899,8 @@ pub fn write_zig_path_native_bindings(
     built: &PathNativeBuild,
 ) -> Result<()> {
     let safe = name.replace('-', "_");
-    let mut exports = crate::expose::c_header_scan::scan_headers(&built.headers);
+    let mut exports =
+        crate::expose::c_header_scan::scan_headers_for(&built.headers, &dep.ecosystem);
     if matches!(dep.ecosystem.as_str(), "zig") || built.source_root.join("root.zig").is_file() {
         for e in crate::expose::zig_export_scan::scan_zig_sources(&built.source_root) {
             if !exports.iter().any(|x| x.export_name == e.export_name) {

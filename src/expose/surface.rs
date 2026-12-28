@@ -129,7 +129,12 @@ pub fn emit_csharp_dllimports(exports: &[ExportFn], lib_name: &str) -> String {
         out.push_str(&format!(
             "\n    [DllImport(\"{lib_name}\", CallingConvention = CallingConvention.Cdecl)]\n\
              public static extern {} {}({params});\n",
-            e.ret.csharp_ty(),
+            // Native string returns can borrow static or thread-local storage.
+            // P/Invoke must not free the pointer after marshaling it.
+            match e.ret {
+                FfiType::ConstCChar | FfiType::MutCChar => "IntPtr".into(),
+                _ => e.ret.csharp_ty(),
+            },
             e.export_name
         ));
     }
@@ -297,7 +302,7 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
             early.as_str()
         };
         out.push_str(&format!(
-            "\n#[no_mangle]\npub {unsafe_kw}extern \"C\" fn {}({params_sig}){ret_arrow} {{\n    rig_guard({fallback}, move || {{\n    {body}\n    }})\n}}\n",
+            "\n#[no_mangle]\npub {unsafe_kw}extern \"C\" fn {}({params_sig}){ret_arrow} {{\n    self::rig_guard({fallback}, move || {{\n    {body}\n    }})\n}}\n",
             e.export_name
         ));
     }

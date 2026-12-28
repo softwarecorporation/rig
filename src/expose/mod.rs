@@ -500,6 +500,15 @@ fn write_mod_rs(ctx: &AppCtx) -> Result<()> {
 }
 
 pub fn remove_expose_artifacts(ctx: &AppCtx, name: &str, ecosystem: &str) -> Result<()> {
+    remove_artifacts(ctx, name, ecosystem, ctx.manifest.dependencies.get(name))
+}
+
+pub(crate) fn remove_artifacts(
+    ctx: &AppCtx,
+    name: &str,
+    ecosystem: &str,
+    removed: Option<&Dependency>,
+) -> Result<()> {
     match (ctx.host.language, ecosystem) {
         (Language::CSharp, "csharp") => {
             registry_host::sync_csproj(ctx)?;
@@ -528,9 +537,25 @@ pub fn remove_expose_artifacts(ctx: &AppCtx, name: &str, ecosystem: &str) -> Res
     if shim.exists() {
         let _ = std::fs::remove_dir_all(&shim);
     }
-    let native = shim::native_out_dir(ctx, name);
-    if native.exists() {
-        let _ = std::fs::remove_dir_all(&native);
+    let default_dir = ctx.root.join(&ctx.manifest.expose.build_dir).join(name);
+    if let Some(dep) = removed
+        && let native = ctx.root.join(native_rel_for(ctx, name, dep))
+        && native != default_dir
+    {
+        // An override can point at a shared directory. Only remove our library.
+        if dep.expose
+            && matches!(
+                dep.ecosystem.as_str(),
+                "c" | "cpp" | "zig" | "nim" | "v" | "odin" | "hare"
+            )
+        {
+            let lib = path_native::shared_lib_path(&native, &format!("{safe}_native"));
+            if lib.try_exists()? {
+                std::fs::remove_file(lib)?;
+            }
+        }
+    } else if default_dir.exists() {
+        std::fs::remove_dir_all(&default_dir)?;
     }
     write_mod_rs(ctx)?;
     ts_host::write_ts_manifest(ctx)?;

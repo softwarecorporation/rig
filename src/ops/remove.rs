@@ -9,21 +9,25 @@ pub fn run(args: &RemoveArgs, g: &Globals) -> Result<u8> {
     if args.packages.is_empty() {
         bail!("no packages specified");
     }
+    manifest::lock::transaction(g.dry_run, || remove(args, g))
+}
+
+fn remove(args: &RemoveArgs, g: &Globals) -> Result<u8> {
     let mut ctx = util::load_ctx(g, true)?;
     for name in &args.packages {
-        if !ctx.manifest.dependencies.contains_key(name) {
+        let Some(removed) = ctx.manifest.dependencies.remove(name) else {
             eprintln!("warn: {name} not in rig.toml");
             continue;
-        }
+        };
         if g.dry_run {
             println!("would remove {name}");
             continue;
         }
-        let removed = ctx.manifest.dependencies.remove(name);
         ctx.lock.remove(name);
-        let _ = edit::cargo_remove_dep(&ctx.root.join("Cargo.toml"), name);
-        let eco = removed.map(|d| d.ecosystem).unwrap_or_default();
-        expose::remove_expose_artifacts(&ctx, name, &eco)?;
+        if removed.ecosystem == "cargo" && ctx.host.language == crate::detect::Language::Rust {
+            edit::cargo_remove_dep(&ctx.root.join("Cargo.toml"), name)?;
+        }
+        expose::remove_artifacts(&ctx, name, &removed.ecosystem, Some(&removed))?;
         println!("removed {name}");
     }
     if !g.dry_run {

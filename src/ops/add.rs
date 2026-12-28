@@ -10,6 +10,10 @@ use anyhow::Result;
 
 pub fn run(args: &AddArgs, g: &Globals) -> Result<u8> {
     resolve::ensure_packages(&args.packages)?;
+    manifest::lock::transaction(g.dry_run, || add(args, g))
+}
+
+fn add(args: &AddArgs, g: &Globals) -> Result<u8> {
     let mut ctx = util::load_ctx(g, true)?;
 
     if let Some(h) = &args.host {
