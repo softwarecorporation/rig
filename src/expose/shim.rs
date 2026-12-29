@@ -323,6 +323,15 @@ fn build_generic_surface(
         }
     }
     let mut exports = marker_exports(name, version);
+    // Filtering wrapper records cannot remove a symbol defined by the dependency.
+    for marker in &exports {
+        if scan.upstream_symbols.contains(&marker.export_name) {
+            bail!(
+                "cannot generate façade for {name}: upstream defines reserved symbol `{}`",
+                marker.export_name
+            );
+        }
+    }
     // Marker symbols are defined by the façade itself; an upstream fn that
     // auto-wraps to the same name (e.g. `pub fn last_panic`) would clash.
     let before = wraps.len();
@@ -632,7 +641,11 @@ thread_local! {{
 fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
     let _ = RIG_LAST_PANIC.try_with(|p| p.borrow_mut().take());
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {{
-        Ok(value) => value,
+        Ok(value) => {{
+            // A callback may have caught a nested panic during this successful call.
+            let _ = RIG_LAST_PANIC.try_with(|p| p.borrow_mut().take());
+            value
+        }}
         Err(payload) => {{
             let msg = payload
                 .downcast_ref::<&str>()
@@ -1416,6 +1429,23 @@ mod tests {
         assert_eq!(lib.matches("fn rig_last_panic(").count(), 1);
         assert!(lib.contains("fn rig_ok("));
         assert!(lib.contains("self::rig_guard("));
+
+        for (symbol, definition) in [
+            (
+                "rig_last_panic",
+                "#[no_mangle] pub extern \"C\" fn rig_last_panic() {}",
+            ),
+            (
+                "rig_version",
+                "#[unsafe(export_name = \"rig_version\")] static VERSION: u8 = 1;",
+            ),
+        ] {
+            std::fs::write(root.join("src/lib.rs"), definition).unwrap();
+            let err =
+                build_generic_surface("rig", "1.0.0", Some(root), root, "rig_ffi", root, None)
+                    .unwrap_err();
+            assert!(err.to_string().contains(symbol), "{err}");
+        }
     }
 
     #[test]
