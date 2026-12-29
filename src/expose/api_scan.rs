@@ -658,8 +658,9 @@ fn push_param(out: &mut Vec<Param>, name: &str, ty_raw: &str) -> Option<()> {
 /// Follows the module tree from the library entry point (`[lib] path`, else
 /// `src/lib.rs`, else `lib.rs`) so callee paths are real (`crate::a::b::f`).
 /// Exports only free `pub fn`s reachable from outside the crate: through a
-/// chain of `pub mod`s, or via a `pub use` at the crate root. Skips items under
-/// `#[cfg(..)]`, `impl`/trait methods, `extern` import blocks, and macro bodies.
+/// chain of `pub mod`s, or via a `pub use` at the crate root. Items under
+/// `#[cfg(..)]` can reserve names but never supply wrappers. Skips `impl`/trait
+/// methods, `extern` import blocks, and macro bodies as callable exports.
 pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
     let (lib, bare_imports) = lib_entry(crate_root);
     let mut scan = SynScan {
@@ -679,28 +680,28 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
     let Some(lib) = lib else {
         return scan.report;
     };
-    scan.walk_file(&lib, &[], true, lib.parent().unwrap_or(crate_root));
+    scan.walk_file(&lib, &[], Scope::Public, lib.parent().unwrap_or(crate_root));
     scan.resolve_imports();
 
     // Two distinct values reaching the same glob name make that Rust path
     // ambiguous. A suffixed C symbol cannot fix an ambiguous Rust callee.
     let mut claims = BTreeMap::<String, usize>::new();
-    let mut claim = |path: &[String]| {
-        let names = scan.root_aliases(path);
-        for name in &names {
-            *claims.entry(plain_ident(name).to_owned()).or_default() += 1;
+    let functions = std::mem::take(&mut scan.fns);
+    for path in scan
+        .other_values
+        .iter()
+        .chain(functions.iter().map(|f| &f.path))
+    {
+        for name in scan.root_aliases(path, true) {
+            *claims.entry(plain_ident(&name).to_owned()).or_default() += 1;
         }
-        names
-    };
-    for path in &scan.other_values {
-        claim(path);
     }
-    let aliases: Vec<_> = scan.fns.iter().map(|found| claim(&found.path)).collect();
     let mut candidates = Vec::new();
-    for (found, names) in scan.fns.into_iter().zip(aliases) {
+    for found in functions {
         let mut path = found.path;
         if !found.public_chain {
-            if let Some(alias) = names
+            if let Some(alias) = scan
+                .root_aliases(&path, false)
                 .into_iter()
                 .find(|name| claims[plain_ident(name)] == 1)
             {
@@ -791,6 +792,26 @@ enum BareImports {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    Public,
+    Private,
+    // Conditional contents can compete for a path, never supply a wrapper.
+    Conditional,
+}
+
+impl Scope {
+    fn nested(self, public: bool, attrs: &[syn::Attribute]) -> Self {
+        if self == Self::Conditional || has_cfg(attrs) {
+            Self::Conditional
+        } else if self == Self::Public && public {
+            Self::Public
+        } else {
+            Self::Private
+        }
+    }
+}
+
 struct SynScan {
     report: ScanReport,
     safe: String,
@@ -798,7 +819,9 @@ struct SynScan {
     fns: Vec<FoundFn>,
     other_values: Vec<Vec<String>>,
     uses: Vec<Reexport>,
-    bindings: BTreeMap<Vec<String>, BTreeSet<String>>,
+    // A possible binding blocks a callable glob, but only a definite one
+    // rules out competitors from the glob in every configuration.
+    bindings: BTreeMap<Vec<String>, BTreeMap<String, bool>>,
     types: BTreeSet<Vec<String>>,
     active: BTreeSet<PathBuf>,
 }
@@ -807,12 +830,13 @@ struct Reexport {
     source: Vec<String>,
     module: Vec<String>,
     public: bool,
+    conditional: bool,
     // A glob preserves the leaf name of each direct child.
     alias: Option<String>,
 }
 
 impl SynScan {
-    fn walk_file(&mut self, path: &Path, module: &[String], public_chain: bool, dir: &Path) {
+    fn walk_file(&mut self, path: &Path, module: &[String], scope: Scope, dir: &Path) {
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
@@ -822,10 +846,10 @@ impl SynScan {
             return;
         }
         match syn::parse_file(&text) {
-            Ok(f) if !has_cfg(&f.attrs) => self.walk_items(
+            Ok(f) if !cfg_disabled(&f.attrs) => self.walk_items(
                 &f.items,
                 module,
-                public_chain,
+                scope.nested(true, &f.attrs),
                 dir,
                 path.parent().unwrap_or(dir),
             ),
@@ -836,11 +860,13 @@ impl SynScan {
     }
 
     // Explicit value bindings win over globs, even if private or declared later.
-    fn bind(&mut self, module: &[String], ident: &syn::Ident) {
-        self.bindings
+    fn bind(&mut self, module: &[String], name: String, definite: bool) {
+        *self
+            .bindings
             .entry(module.to_vec())
             .or_default()
-            .insert(ident.unraw().to_string());
+            .entry(name)
+            .or_default() |= definite;
     }
 
     fn bind_other_value(
@@ -849,11 +875,16 @@ impl SynScan {
         ident: &syn::Ident,
         public: bool,
         attrs: &[syn::Attribute],
+        scope: Scope,
     ) {
         if cfg_disabled(attrs) {
             return;
         }
-        self.bind(module, ident);
+        self.bind(
+            module,
+            ident.unraw().to_string(),
+            scope != Scope::Conditional && !has_cfg(attrs),
+        );
         // A feature can introduce a competing value even though we cannot
         // generate a wrapper that depends on that feature being enabled.
         if public {
@@ -868,11 +899,12 @@ impl SynScan {
     }
 
     fn record_symbol(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
-        if !attrs.is_empty()
-            && !cfg_disabled(attrs)
-            && let Some(symbol) = exported_symbol(attrs, &ident.unraw().to_string())
-        {
-            self.report.upstream_symbols.insert(symbol);
+        if !attrs.is_empty() && !cfg_disabled(attrs) {
+            self.report.upstream_symbols.extend(linker_names(
+                attrs,
+                &ident.unraw().to_string(),
+                true,
+            ));
         }
     }
 
@@ -880,48 +912,55 @@ impl SynScan {
         &mut self,
         items: &[syn::Item],
         module: &[String],
-        public_chain: bool,
+        scope: Scope,
         dir: &Path,
         source_dir: &Path,
     ) {
+        let definite = |attrs: &[syn::Attribute]| scope != Scope::Conditional && !has_cfg(attrs);
         for item in items {
             match item {
                 syn::Item::Use(u) if !cfg_disabled(&u.attrs) => {
-                    self.collect_use_tree(&u.tree, module, Vec::new(), u);
+                    self.collect_use_tree(&u.tree, module, Vec::new(), u, !definite(&u.attrs));
                 }
                 syn::Item::Fn(f) if !cfg_disabled(&f.attrs) => {
                     self.record_symbol(&f.attrs, &f.sig.ident);
-                    if !is_public(&f.vis) || has_cfg(&f.attrs) {
-                        self.bind_other_value(module, &f.sig.ident, is_public(&f.vis), &f.attrs);
+                    if !is_public(&f.vis) || !definite(&f.attrs) {
+                        self.bind_other_value(
+                            module,
+                            &f.sig.ident,
+                            is_public(&f.vis),
+                            &f.attrs,
+                            scope,
+                        );
                         continue;
                     }
-                    self.bind(module, &f.sig.ident);
+                    self.bind(module, f.sig.ident.unraw().to_string(), true);
                     self.fns.push(FoundFn {
                         path: child_path(module, f.sig.ident.to_string()),
-                        public_chain,
+                        public_chain: scope == Scope::Public,
                         item: f.clone(),
                     });
                 }
                 syn::Item::Const(c) => {
-                    self.bind_other_value(module, &c.ident, is_public(&c.vis), &c.attrs);
+                    self.bind_other_value(module, &c.ident, is_public(&c.vis), &c.attrs, scope);
                 }
                 syn::Item::Static(s) => {
                     self.record_symbol(&s.attrs, &s.ident);
-                    self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs);
+                    self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs, scope);
                 }
                 syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
                     let public = is_public(&s.vis) && s.fields.iter().all(|f| is_public(&f.vis));
-                    self.bind_other_value(module, &s.ident, public, &s.attrs);
+                    self.bind_other_value(module, &s.ident, public, &s.attrs, scope);
                 }
-                syn::Item::Struct(s) if !cfg_disabled(&s.attrs) => self.bind_type(module, &s.ident),
-                syn::Item::Type(t) if !cfg_disabled(&t.attrs) => self.bind_type(module, &t.ident),
-                syn::Item::Trait(t) if !cfg_disabled(&t.attrs) => self.bind_type(module, &t.ident),
-                syn::Item::TraitAlias(t) if !cfg_disabled(&t.attrs) => {
-                    self.bind_type(module, &t.ident)
-                }
-                syn::Item::Union(u) if !cfg_disabled(&u.attrs) => self.bind_type(module, &u.ident),
+                syn::Item::Struct(s) if definite(&s.attrs) => self.bind_type(module, &s.ident),
+                syn::Item::Type(t) if definite(&t.attrs) => self.bind_type(module, &t.ident),
+                syn::Item::Trait(t) if definite(&t.attrs) => self.bind_type(module, &t.ident),
+                syn::Item::TraitAlias(t) if definite(&t.attrs) => self.bind_type(module, &t.ident),
+                syn::Item::Union(u) if definite(&u.attrs) => self.bind_type(module, &u.ident),
                 syn::Item::Enum(e) if !cfg_disabled(&e.attrs) => {
-                    self.bind_type(module, &e.ident);
+                    if definite(&e.attrs) {
+                        self.bind_type(module, &e.ident);
+                    }
                     let variants = child_path(module, e.ident.to_string());
                     let public = is_public(&e.vis);
                     for variant in &e.variants {
@@ -929,18 +968,22 @@ impl SynScan {
                             continue;
                         }
                         if matches!(variant.fields, syn::Fields::Named(_)) {
-                            self.bind_type(&variants, &variant.ident);
+                            if definite(&e.attrs) && !has_cfg(&variant.attrs) {
+                                self.bind_type(&variants, &variant.ident);
+                            }
                         } else {
                             self.bind_other_value(
                                 &variants,
                                 &variant.ident,
                                 public,
                                 &variant.attrs,
+                                scope.nested(public, &e.attrs),
                             );
                         }
                     }
                 }
                 syn::Item::ForeignMod(block) if !cfg_disabled(&block.attrs) => {
+                    let block_scope = scope.nested(true, &block.attrs);
                     for item in &block.items {
                         match item {
                             syn::ForeignItem::Fn(f) => self.bind_other_value(
@@ -948,11 +991,18 @@ impl SynScan {
                                 &f.sig.ident,
                                 is_public(&f.vis),
                                 &f.attrs,
+                                block_scope,
                             ),
-                            syn::ForeignItem::Static(s) => {
-                                self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs)
-                            }
-                            syn::ForeignItem::Type(t) if !cfg_disabled(&t.attrs) => {
+                            syn::ForeignItem::Static(s) => self.bind_other_value(
+                                module,
+                                &s.ident,
+                                is_public(&s.vis),
+                                &s.attrs,
+                                block_scope,
+                            ),
+                            syn::ForeignItem::Type(t)
+                                if block_scope != Scope::Conditional && !has_cfg(&t.attrs) =>
+                            {
                                 self.bind_type(module, &t.ident)
                             }
                             _ => {}
@@ -973,21 +1023,23 @@ impl SynScan {
                     }
                 }
                 syn::Item::Mod(m) => {
-                    if has_cfg(&m.attrs) {
+                    if cfg_disabled(&m.attrs) {
                         continue;
                     }
-                    self.bind_type(module, &m.ident);
+                    if definite(&m.attrs) {
+                        self.bind_type(module, &m.ident);
+                    }
                     if m.attrs.iter().any(|a| cfg_attr_has(&a.meta, "path")) {
                         self.report.skipped_unfriendly += 1;
                         continue;
                     }
                     let name = m.ident.unraw().to_string();
                     let child = child_path(module, m.ident.to_string());
-                    let child_public = public_chain && is_public(&m.vis);
+                    let child_scope = scope.nested(is_public(&m.vis), &m.attrs);
                     let child_dir = dir.join(&name);
                     if let Some((_, items)) = &m.content {
                         let inline = path_attr(&m.attrs).map_or(child_dir, |p| dir.join(p));
-                        self.walk_items(items, &child, child_public, &inline, &inline);
+                        self.walk_items(items, &child, child_scope, &inline, &inline);
                         continue;
                     }
                     if let Some(p) = path_attr(&m.attrs) {
@@ -995,7 +1047,7 @@ impl SynScan {
                         self.walk_file(
                             &file,
                             &child,
-                            child_public,
+                            child_scope,
                             file.parent().unwrap_or(source_dir),
                         );
                     } else if let Some(file) =
@@ -1003,7 +1055,7 @@ impl SynScan {
                             .into_iter()
                             .find(|p| p.is_file())
                     {
-                        self.walk_file(&file, &child, child_public, &child_dir);
+                        self.walk_file(&file, &child, child_scope, &child_dir);
                     }
                 }
                 _ => {}
@@ -1017,22 +1069,23 @@ impl SynScan {
         module: &[String],
         mut prefix: Vec<String>,
         item: &syn::ItemUse,
+        conditional: bool,
     ) {
         let alias = match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
-                self.collect_use_tree(&p.tree, module, prefix, item);
+                self.collect_use_tree(&p.tree, module, prefix, item, conditional);
                 return;
             }
             syn::UseTree::Group(g) => {
                 for t in &g.items {
-                    self.collect_use_tree(t, module, prefix.clone(), item);
+                    self.collect_use_tree(t, module, prefix.clone(), item, conditional);
                 }
                 return;
             }
             // A `self` leaf in a group imports only the type namespace.
             syn::UseTree::Name(n) if n.ident == "self" => {
-                if let Some(name) = prefix.last() {
+                if !conditional && let Some(name) = prefix.last() {
                     self.types.insert(child_path(module, plain_ident(name)));
                 }
                 return;
@@ -1046,7 +1099,9 @@ impl SynScan {
                     return;
                 }
                 if r.ident == "self" || r.ident == "super" || r.ident == "crate" {
-                    self.bind_type(module, &r.rename);
+                    if !conditional {
+                        self.bind_type(module, &r.rename);
+                    }
                     return;
                 }
                 prefix.push(r.ident.to_string());
@@ -1057,13 +1112,13 @@ impl SynScan {
         // Since 2018, a leading `::` names an external crate.
         if item.leading_colon.is_some() && !matches!(self.bare_imports, BareImports::CrateRoot) {
             if let Some(ident) = alias {
-                self.bind(module, ident);
+                self.bind(module, ident.unraw().to_string(), !conditional);
             }
             return;
         }
         // A private glob can supply the module prefix of a public re-export.
         // Keep it for resolution only; resolve_imports drops non-public edges.
-        let public = is_public(&item.vis) && !has_cfg(&item.attrs);
+        let public = is_public(&item.vis);
 
         // Resolve each branch of a group separately: `use {a::f, self::b::g}`
         // has two different starting points in Rust 2015.
@@ -1076,7 +1131,7 @@ impl SynScan {
                 BareImports::CurrentModule => module.to_vec(),
                 BareImports::Unknown => {
                     if let Some(ident) = alias {
-                        self.bind(module, ident);
+                        self.bind(module, ident.unraw().to_string(), !conditional);
                     }
                     return;
                 }
@@ -1097,6 +1152,7 @@ impl SynScan {
             source,
             module: module.to_vec(),
             public,
+            conditional,
             alias: alias.map(ToString::to_string),
         });
     }
@@ -1107,7 +1163,8 @@ impl SynScan {
         loop {
             let before = self.types.len();
             for edge in &self.uses {
-                if let Some(alias) = &edge.alias
+                if !edge.conditional
+                    && let Some(alias) = &edge.alias
                     && let Some((leaf, module)) = edge.source.split_last()
                     && self.types.contains(&child_path(module, plain_ident(leaf)))
                 {
@@ -1134,11 +1191,15 @@ impl SynScan {
                 && glob_targets.contains(&edge.module)
                 && !self.type_only(&edge.source)
             {
-                explicit.push((edge.module.clone(), plain_ident(alias).to_owned()));
+                explicit.push((
+                    edge.module.clone(),
+                    plain_ident(alias).to_owned(),
+                    !edge.conditional,
+                ));
             }
         }
-        for (module, name) in explicit {
-            self.bindings.entry(module).or_default().insert(name);
+        for (module, name, definite) in explicit {
+            self.bind(&module, name, definite);
         }
         self.uses.retain(|edge| edge.public);
     }
@@ -1160,7 +1221,7 @@ impl SynScan {
             if self
                 .bindings
                 .get(module)
-                .is_some_and(|names| names.contains(leaf))
+                .is_some_and(|names| names.contains_key(leaf))
             {
                 return false;
             }
@@ -1210,7 +1271,7 @@ impl SynScan {
     }
 
     /// Root-level names under which `module::leaf` is re-exported, if any.
-    fn root_aliases(&self, path: &[String]) -> Vec<String> {
+    fn root_aliases(&self, path: &[String], include_conditional: bool) -> Vec<String> {
         let mut aliases = Vec::new();
         let mut todo = vec![path.to_vec()];
         let mut seen = BTreeSet::new();
@@ -1219,13 +1280,17 @@ impl SynScan {
                 continue;
             };
             for edge in &self.uses {
+                if edge.conditional && !include_conditional {
+                    continue;
+                }
                 let name = match &edge.alias {
                     Some(alias) if same_path(&edge.source, &path) => alias,
                     None if same_path(&edge.source, module) => {
                         if self
                             .bindings
                             .get(&edge.module)
-                            .is_some_and(|names| names.contains(plain_ident(leaf)))
+                            .and_then(|names| names.get(plain_ident(leaf)))
+                            .is_some_and(|definite| *definite || !include_conditional)
                         {
                             continue;
                         }
@@ -1355,55 +1420,55 @@ fn cfg_attr_has(meta: &syn::Meta, name: &str) -> bool {
 }
 
 fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
-    attrs.iter().find_map(|a| {
-        if !a.path().is_ident("path") {
-            return None;
-        }
-        match &a.meta {
-            syn::Meta::NameValue(nv) => match &nv.value {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
-                    ..
-                }) => Some(s.value()),
-                _ => None,
-            },
-            _ => None,
-        }
-    })
+    attrs
+        .iter()
+        .filter(|a| a.path().is_ident("path"))
+        .find_map(|a| path_attr_value(&a.meta))
 }
 
 /// `#[no_mangle]`, `#[unsafe(no_mangle)]`, or `#[export_name = ".."]` (edition 2024 form included).
 fn exported_symbol(attrs: &[syn::Attribute], ident: &str) -> Option<String> {
-    for a in attrs {
-        let path = a.path();
-        if path.is_ident("no_mangle") {
-            return Some(ident.to_string());
-        }
-        if path.is_ident("export_name") {
-            return path_attr_value(a);
-        }
-        if path.is_ident("unsafe")
-            && let Ok(inner) = a.parse_args::<syn::Meta>()
-        {
-            if inner.path().is_ident("no_mangle") {
-                return Some(ident.to_string());
-            }
-            if inner.path().is_ident("export_name")
-                && let syn::Meta::NameValue(nv) = inner
-                && let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
-                    ..
-                }) = nv.value
+    linker_names(attrs, ident, false).into_iter().next()
+}
+
+// Reserve all possible names, but only advertise a direct C export if the
+// attribute that supplies its linker name is definitely enabled.
+fn linker_names(attrs: &[syn::Attribute], ident: &str, include_conditional: bool) -> Vec<String> {
+    fn collect(meta: &syn::Meta, ident: &str, include_conditional: bool, names: &mut Vec<String>) {
+        if meta.path().is_ident("no_mangle") {
+            names.push(ident.to_owned());
+        } else if meta.path().is_ident("export_name") {
+            names.extend(path_attr_value(meta));
+        } else if let syn::Meta::List(list) = meta {
+            if list.path.is_ident("unsafe")
+                && let Ok(inner) = list.parse_args::<syn::Meta>()
             {
-                return Some(s.value());
+                collect(&inner, ident, include_conditional, names);
+            }
+            if list.path.is_ident("cfg_attr")
+                && let Ok(args) = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                && args
+                    .first()
+                    .and_then(cfg_constant)
+                    .unwrap_or(include_conditional)
+            {
+                for attr in args.iter().skip(1) {
+                    collect(attr, ident, include_conditional, names);
+                }
             }
         }
     }
-    None
+    let mut names = Vec::new();
+    for attr in attrs {
+        collect(&attr.meta, ident, include_conditional, &mut names);
+    }
+    names
 }
 
-fn path_attr_value(a: &syn::Attribute) -> Option<String> {
-    match &a.meta {
+fn path_attr_value(meta: &syn::Meta) -> Option<String> {
+    match meta {
         syn::Meta::NameValue(nv) => match &nv.value {
             syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(s),
@@ -2090,9 +2155,13 @@ pub fn not_reexported(x: u64) -> u64 { x }
             &[(
                 "src/lib.rs",
                 r#"
-#[unsafe(no_mangle)] pub static probe_api_f: u8 = 7;
+#[cfg_attr(all(), unsafe(no_mangle))] pub static probe_api_f: u8 = 7;
 #[unsafe(export_name = "probe_api_f_2")] fn private() {}
 #[unsafe(export_name = "probe_api_f_3")] pub extern "C" fn native() {}
+#[cfg_attr(unix, cfg_attr(feature = "extra", unsafe(export_name = "probe_api_f_4")))]
+#[cfg_attr(windows, export_name = "probe_api_f_5")]
+#[cfg_attr(any(), no_mangle)]
+fn probe_api_f_6() {}
 pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
 "#,
             )],
@@ -2101,7 +2170,7 @@ pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
             callees(&report),
             [
                 ("probe_api_f_3".into(), "probe::native".into()),
-                ("probe_api_f_4".into(), "probe::api::f".into()),
+                ("probe_api_f_6".into(), "probe::api::f".into()),
             ]
         );
     }
@@ -2410,6 +2479,43 @@ pub use competing::*;
     }
 
     #[test]
+    fn scanner_counts_possible_modules_and_reexports_without_calling_them() {
+        let report = scan_lib(
+            "probe",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"
+mod calls { pub fn f(x: u32) {} pub fn g() {} pub fn h() {} pub fn keep() {} }
+#[cfg(feature = "extra")] pub mod imp {
+    pub fn f() -> bool { true }
+    pub mod nested { #[no_mangle] pub extern "C" fn probe_keep() {} }
+}
+#[cfg(not(feature = "extra"))] pub mod imp {}
+#[cfg(any())] mod imp { pub fn keep() {} }
+mod values { pub const g: u8 = 0; pub fn only_with_extra() {} }
+mod forwarded { #[cfg(feature = "extra")] pub use crate::values::*; }
+mod platform;
+#[cfg(not(unix))] mod platform {}
+pub use calls::*;
+pub use imp::*;
+pub use forwarded::*;
+pub use platform::*;
+"#,
+                ),
+                (
+                    "src/platform.rs",
+                    "#![cfg(unix)]\npub fn h() {} pub fn unix_only() {}",
+                ),
+            ],
+        );
+        assert_eq!(
+            callees(&report),
+            [("probe_keep_2".into(), "probe::keep".into())]
+        );
+    }
+
+    #[test]
     fn scanner_counts_non_function_values_in_competing_globs() {
         let report = scan_lib(
             "probe",
@@ -2558,22 +2664,25 @@ pub use api::{f, keep};
             &[(
                 "src/lib.rs",
                 r#"
-mod calls { pub fn keep() {} pub fn hidden() {} }
-mod types { pub type keep = u8; pub type hidden = u8; }
+mod calls { pub fn keep() {} pub fn hidden() {} pub fn conditional() {} }
+mod types { pub type keep = u8; pub type hidden = u8; pub type conditional = u8; }
 mod group {
     pub mod renamed { pub const keep: u8 = 0; }
     pub mod other { pub const hidden: u8 = 0; }
+    pub mod maybe { pub const conditional: u8 = 0; }
 }
 mod api {
     use crate::types as renamed;
+    #[cfg(feature = "extra")] use crate::types as maybe;
     use crate::calls::keep as other;
     use crate::group::*;
     pub use renamed::keep;
+    pub use maybe::conditional;
     pub use other::hidden;
     pub use crate::types::*;
 }
 pub use calls::*;
-pub use api::{keep, hidden};
+pub use api::{keep, hidden, conditional};
 "#,
             )],
         );
