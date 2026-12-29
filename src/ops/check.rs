@@ -30,8 +30,8 @@ pub fn run(args: &CheckArgs, g: &Globals) -> Result<u8> {
             .unwrap_or_default(),
     );
 
-    match util::load_ctx(g, false) {
-        Ok(ctx) if ctx.manifest_path.is_file() => {
+    match util::load_project_ctx(g)? {
+        Some(ctx) => {
             ok(
                 "rig.toml",
                 true,
@@ -71,7 +71,7 @@ pub fn run(args: &CheckArgs, g: &Globals) -> Result<u8> {
                 }
             }
         }
-        _ => {
+        None => {
             println!("skip  rig.toml (not found — run rig init)");
         }
     }

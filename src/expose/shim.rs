@@ -144,6 +144,10 @@ pub fn ensure_shim(
     let shim = shim_dir(ctx, name);
     crate::util::ensure_parent(&shim)?;
     let dir = crate::manifest::lock::stage(&shim)?;
+    let version = resolved
+        .map(|r| r.version.as_str())
+        .or(dep.version.as_deref())
+        .unwrap_or("*");
 
     // Passthrough: upstream already ships a cdylib — build it directly.
     if let Some(path) = resolve_dep_path(&ctx.root, resolved, dep) {
@@ -157,6 +161,15 @@ pub fn ensure_shim(
                 dir.join("PASSTHROUGH"),
                 format!("upstream cdylib at {}\n", path.display()),
             )?;
+            let scan = ScanReport::default();
+            write_surface_json(
+                &dir.join("surface.json"),
+                name,
+                version,
+                &lib_name,
+                &exports,
+                &scan,
+            )?;
             return Ok(ShimArtifacts {
                 shim_dir: path,
                 header: header_path,
@@ -164,7 +177,7 @@ pub fn ensure_shim(
                 out_dir,
                 passthrough: true,
                 exports,
-                scan: ScanReport::default(),
+                scan,
             });
         }
     }
@@ -172,10 +185,6 @@ pub fn ensure_shim(
     std::fs::create_dir_all(dir.join("src")).with_context(|| format!("mkdir {}", dir.display()))?;
 
     let lib_name = format!("{}_ffi", crate_ident(name));
-    let version = resolved
-        .map(|r| r.version.as_str())
-        .or(dep.version.as_deref())
-        .unwrap_or("*");
 
     let dep_toml = cargo_dep_line(&ctx.root, name, resolved, dep)?;
     let cargo_toml = format!(

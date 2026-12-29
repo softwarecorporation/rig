@@ -214,7 +214,7 @@ fn build_rs_markers(name: &str) -> (String, String) {
 
 /// Idempotently add link-search + rpath lines for a rig-built native library
 /// to the Rust host's build script (created when absent), between
-/// per-package `rig-link` markers at the top of `fn main`.
+/// per-package `rig-link` markers at the top of each top-level `fn main`.
 pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<()> {
     let Some(path) = build_script_path(root)? else {
         anyhow::bail!(
@@ -231,20 +231,23 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
     };
     let text = strip_build_rs_link(&text, name);
     let script = syn::parse_file(&text).with_context(|| format!("parse {}", path.display()))?;
-    let mut mains = script.items.iter().filter_map(|item| match item {
-        syn::Item::Fn(f) if f.sig.ident == "main" => Some(f.block.brace_token.span.open()),
-        _ => None,
-    });
-    let (Some(brace), None) = (mains.next(), mains.next()) else {
+    let mains: Vec<_> = script
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == "main" => Some(f.block.brace_token.span.open()),
+            _ => None,
+        })
+        .collect();
+    if mains.is_empty() {
         anyhow::bail!(
-            "{} needs exactly one top-level main to link `{name}`",
+            "{} needs at least one top-level main to link `{name}`",
             path.display()
         );
-    };
+    }
     // Right after the brace, so `fn main() {}` works too. syn strips these prefixes.
-    let insert_at = text.len() - text.trim_start_matches('\u{feff}').len()
-        + script.shebang.as_ref().map_or(0, String::len)
-        + brace.byte_range().end;
+    let prefix_len = text.len() - text.trim_start_matches('\u{feff}').len()
+        + script.shebang.as_ref().map_or(0, String::len);
     let rel = native_rel.replace('\\', "/").replace('"', "\\\"");
     let (begin, end) = build_rs_markers(name);
     let block = format!(
@@ -256,7 +259,10 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
     } else {
         block
     };
-    out.insert_str(insert_at, &block);
+    // Work backwards so earlier insertions cannot shift later entry points.
+    for brace in mains.into_iter().rev() {
+        out.insert_str(prefix_len + brace.byte_range().end, &block);
+    }
     lock::write(&path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
@@ -362,6 +368,76 @@ mod tests {
         );
         unpatch_build_rs_link(dir.path(), "foo").unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn build_rs_conditional_mains_each_get_repeatable_link_blocks() {
+        let source = r##"// Example: fn main() {}
+/* fn main() {} */
+const EXAMPLE: &str = r#"fn main() {}"#;
+mod helper { pub fn main() {} }
+#[cfg(unix)]
+fn main() {}
+#[cfg(not(unix))]
+fn main() {
+    println!("unchanged");
+}
+"##;
+        for newline in ["\n", "\r\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("build.rs");
+            let original = source.replace('\n', newline);
+            fs::write(&path, &original).unwrap();
+            patch_build_rs_link(dir.path(), "foobar", "target/rig/foobar").unwrap();
+            let other_package = fs::read_to_string(&path).unwrap();
+            patch_build_rs_link(dir.path(), "foo", "target/rig/old").unwrap();
+            patch_build_rs_link(dir.path(), "foo", "target/rig/foo").unwrap();
+            let patched = fs::read_to_string(&path).unwrap();
+            patch_build_rs_link(dir.path(), "foo", "target/rig/foo").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), patched);
+            assert!(!patched.contains("target/rig/old"));
+            assert_eq!(
+                patched
+                    .matches(&format!("// rig-link-begin:foo{newline}"))
+                    .count(),
+                2
+            );
+            if newline == "\r\n" {
+                assert!(!patched.replace("\r\n", "").contains('\n'));
+            }
+            let script = syn::parse_file(&patched).unwrap();
+            let mains: Vec<_> = script
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::Item::Fn(f) if f.sig.ident == "main" => Some(f),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(mains.len(), 2);
+            for main in mains {
+                let body = &patched[main.block.brace_token.span.open().byte_range().end
+                    ..main.block.brace_token.span.close().byte_range().start];
+                for package in ["foo", "foobar"] {
+                    assert_eq!(
+                        body.matches(&format!("// rig-link-begin:{package}{newline}"))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        body.matches(&format!("// rig-link-end:{package}{newline}"))
+                            .count(),
+                        1
+                    );
+                }
+                assert!(body.contains("target/rig/foo"));
+            }
+            unpatch_build_rs_link(dir.path(), "foo").unwrap();
+            unpatch_build_rs_link(dir.path(), "foo").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), other_package);
+            unpatch_build_rs_link(dir.path(), "foobar").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
     }
 
     #[test]

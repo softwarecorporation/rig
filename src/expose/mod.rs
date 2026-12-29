@@ -519,25 +519,56 @@ pub(crate) fn remove_artifacts(
         lock::remove(&dir.join(format!("{safe}_bindings.{ext}")), false)?;
     }
     lock::remove(&dir.join(format!("{safe}.ffi.json")), false)?;
-    lock::remove(&shim::shim_dir(ctx, name), true)?;
+    let shim = shim::shim_dir(ctx, name);
     let default_dir = ctx.root.join(&ctx.manifest.expose.build_dir).join(name);
+    // A surviving dependency can put its own staged outputs inside this directory.
+    let shared = ctx.manifest.dependencies.iter().any(|(other, dep)| {
+        other != name
+            && dep.expose
+            && crate::util::paths::is_within(
+                &default_dir,
+                &ctx.root.join(native_rel_for(ctx, other, dep)),
+            )
+    });
     if let Some(dep) = removed
         && let native = ctx.root.join(native_rel_for(ctx, name, dep))
-        && native != default_dir
+        && (native != default_dir || shared)
     {
         // An override can point at a shared directory. Only remove our library.
-        if dep.expose
-            && matches!(
-                dep.ecosystem.as_str(),
-                "c" | "cpp" | "zig" | "nim" | "v" | "odin" | "hare"
-            )
-        {
-            let lib = path_native::shared_lib_path(&native, &format!("{safe}_native"));
-            lock::remove(&lib, false)?;
+        if dep.expose {
+            let lib_name = match dep.ecosystem.as_str() {
+                "c" | "cpp" | "zig" | "nim" | "v" | "odin" | "hare" => {
+                    Some(format!("{safe}_native"))
+                }
+                "cargo" if ctx.host.language != Language::Rust => {
+                    // The vendor manifest can change after installation. Never guess
+                    // which file belongs to an older shim without a recorded surface.
+                    match lock::read(&shim.join("surface.json")) {
+                        Ok(text) => {
+                            let surface: serde_json::Value = serde_json::from_str(&text)?;
+                            let lib = surface["lib_name"].as_str().unwrap_or_default();
+                            if surface["package"] != name
+                                || lib.is_empty()
+                                || !lib.chars().all(|c| c == '_' || c.is_alphanumeric())
+                            {
+                                bail!("invalid installed library for `{name}`");
+                            }
+                            Some(lib.to_owned())
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                _ => None,
+            };
+            if let Some(lib_name) = lib_name {
+                lock::remove(&path_native::shared_lib_path(&native, &lib_name), false)?;
+            }
         }
-    } else {
+    } else if !shared {
         lock::remove(&default_dir, true)?;
     }
+    lock::remove(&shim, true)?;
     write_mod_rs(ctx)?;
     ts_host::write_ts_manifest(ctx)?;
     stamp::write_stamp(ctx)?;

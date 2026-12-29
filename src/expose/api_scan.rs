@@ -777,7 +777,12 @@ impl SynScan {
         for item in items {
             match item {
                 syn::Item::Use(u) if is_public(&u.vis) && !has_cfg(&u.attrs) => {
-                    self.collect_use_tree(&u.tree, module, Vec::new());
+                    let prefix = if u.leading_colon.is_some() {
+                        Vec::new()
+                    } else {
+                        module.to_vec()
+                    };
+                    self.collect_use_tree(&u.tree, module, prefix);
                 }
                 syn::Item::Fn(f) => {
                     if !is_public(&f.vis) || has_cfg(&f.attrs) {
@@ -840,12 +845,9 @@ impl SynScan {
         match tree {
             syn::UseTree::Path(p) => {
                 match p.ident.to_string().as_str() {
-                    "self" => prefix = module.to_vec(),
+                    "self" => {}
                     "crate" => prefix.clear(),
                     "super" => {
-                        if prefix.is_empty() {
-                            prefix = module.to_vec();
-                        }
                         prefix.pop();
                     }
                     seg => prefix.push(seg.to_owned()),
@@ -1586,6 +1588,61 @@ pub fn not_reexported(x: u64) -> u64 { x }
                 .any(|(e, _)| e.contains("unreachable") || e.contains("not_reexported")),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn scanner_uses_local_signature_for_relative_reexport() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod a { pub fn f(x: u32) -> u32 { x } }
+mod imp {
+    pub mod a { pub fn f() -> bool { true } }
+    pub use a::f;
+}
+pub use imp::*;
+"#,
+            )],
+        );
+        assert_eq!(callees(&report), [("probe_f".into(), "probe::f".into())]);
+        let f = &report.exports[0];
+        assert!(f.params.is_empty(), "{f:?}");
+        assert_eq!(f.ret, FfiType::Bool);
+    }
+
+    #[test]
+    fn scanner_resolves_relative_globs_and_explicit_paths_in_one_group() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod a { pub fn f() -> u32 { 0 } }
+mod outer {
+    mod a { pub fn f() -> u16 { 0 } }
+    pub mod imp {
+        mod a { pub fn f() -> bool { true } }
+        mod b { pub fn f() -> u8 { 0 } }
+        pub use {a::*, self::b::f as sibling, super::a::f as parent, crate::a::f as root};
+    }
+}
+pub use outer::imp::{f as local, sibling, parent, root};
+"#,
+            )],
+        );
+        let ret = |callee: &str| {
+            report
+                .exports
+                .iter()
+                .find(|e| e.rust_callee.as_deref() == Some(callee))
+                .map(|e| &e.ret)
+        };
+        assert_eq!(ret("probe::local"), Some(&FfiType::Bool));
+        assert_eq!(ret("probe::sibling"), Some(&FfiType::U8));
+        assert_eq!(ret("probe::parent"), Some(&FfiType::U16));
+        assert_eq!(ret("probe::root"), Some(&FfiType::U32));
     }
 
     #[test]

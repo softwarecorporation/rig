@@ -20,10 +20,18 @@ pub fn build_cargo_cdylib(
     dep: &Dependency,
 ) -> Result<NativeBuild> {
     let artifacts = shim::ensure_shim(ctx, name, resolved, dep)?;
+    // Each transaction stages a fresh shim. Keep dependency builds across syncs.
+    let target_dir = ctx
+        .root
+        .join(&ctx.manifest.expose.cache)
+        .join("cargo")
+        .join(name);
     let mut cargo = Command::new("cargo");
     cargo
         .args(["rustc", "--lib"])
         .arg("--release")
+        .arg("--target-dir")
+        .arg(&target_dir)
         .arg("--manifest-path")
         .arg(artifacts.shim_dir.join("Cargo.toml"))
         .current_dir(&artifacts.shim_dir);
@@ -40,7 +48,6 @@ pub fn build_cargo_cdylib(
             artifacts.shim_dir.display()
         );
     }
-    let target_dir = artifacts.shim_dir.join("target");
     let staged = shim::install_artifacts(&artifacts, &target_dir)?;
     let lib_path = shim::native_out_dir(ctx, name).join(staged.file_name().unwrap());
     Ok(NativeBuild {

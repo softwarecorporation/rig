@@ -79,6 +79,35 @@ pub fn build_path_git_lib(
         );
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        // External build drivers may use the temporary OUT path as the install name.
+        let id = format!("@rpath/lib{lib_name}.dylib");
+        let current = Command::new("otool").arg("-D").arg(&dylib).output()?;
+        if !current.status.success() {
+            bail!("cannot inspect install name for `{name}`");
+        }
+        if String::from_utf8_lossy(&current.stdout).lines().nth(1) != Some(id.as_str()) {
+            if !Command::new("install_name_tool")
+                .args(["-id", &id])
+                .arg(&dylib)
+                .status()?
+                .success()
+            {
+                bail!("cannot set install name for `{name}`");
+            }
+            // Editing Mach-O load commands invalidates the linker’s signature.
+            if !Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&dylib)
+                .status()?
+                .success()
+            {
+                bail!("cannot re-sign the native build for `{name}`");
+            }
+        }
+    }
+
     let headers = collect_headers(&source_root);
     for h in &headers {
         if let Some(fname) = h.file_name() {

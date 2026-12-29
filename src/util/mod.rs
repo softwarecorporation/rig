@@ -19,6 +19,14 @@ pub struct AppCtx {
     pub yes: bool,
 }
 
+pub fn load_project_ctx(globals: &Globals) -> Result<Option<AppCtx>> {
+    let cwd = std::env::current_dir().context("cwd")?;
+    if manifest::find_manifest(&cwd).is_none() {
+        return Ok(None);
+    }
+    load_ctx(globals, true).map(Some)
+}
+
 pub fn load_ctx(globals: &Globals, require_manifest: bool) -> Result<AppCtx> {
     let cwd = std::env::current_dir().context("cwd")?;
     let manifest_path = match manifest::find_manifest(&cwd) {

@@ -214,10 +214,147 @@ fn failed_remove_and_replacement_preserve_the_installed_native_dependency() {
     check();
 }
 
+#[test]
+fn removing_a_default_output_preserves_a_second_dependency_using_it() {
+    if !have("cc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='host'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    write_flat_c_lib(&root.join("vendor/flatlib"));
+    write_rig_toml(
+        root,
+        "rust",
+        "[dependencies.one]\necosystem='c'\npath='vendor/flatlib'\nexpose=true\n\
+         [dependencies.two]\necosystem='c'\npath='vendor/flatlib'\nexpose=true\n\
+         [dependencies.two.expose_opts]\nnative='target/rig/one'\n",
+    );
+    rig().current_dir(root).arg("sync").assert().success();
+    let native = root.join("target/rig/one");
+    let lib = |name: &str| {
+        native.join(format!(
+            "{}{name}_native{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ))
+    };
+    assert!(lib("one").is_file() && lib("two").is_file());
+    std::fs::write(native.join("keep"), "unrelated").unwrap();
+    rig()
+        .current_dir(root)
+        .args(["rm", "one"])
+        .assert()
+        .success();
+    assert!(!lib("one").exists());
+    assert!(lib("two").is_file());
+    assert_eq!(
+        std::fs::read_to_string(native.join("keep")).unwrap(),
+        "unrelated"
+    );
+}
+
+#[test]
+fn removing_a_shared_cargo_library_uses_its_installed_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let package = root.join("vendor/probe");
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(package.join("src/lib.rs"), "pub fn answer() -> u8 { 42 }").unwrap();
+    let manifest = |lib: &str| {
+        std::fs::write(
+            package.join("Cargo.toml"),
+            format!(
+                "[package]\nname='probe'\nversion='0.1.0'\n[lib]\nname='{lib}'\ncrate-type=['cdylib']\n"
+            ),
+        )
+        .unwrap();
+    };
+    manifest("installed");
+    write_rig_toml(
+        root,
+        "c",
+        "[dependencies.probe]\necosystem='cargo'\npath='vendor/probe'\n\
+         [dependencies.probe.expose_opts]\nnative='shared'\n",
+    );
+    rig().current_dir(root).arg("sync").assert().success();
+    let library = |name: &str| {
+        root.join("shared").join(format!(
+            "{}{name}{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ))
+    };
+    assert!(library("installed").is_file());
+    std::fs::write(library("unrelated"), "keep").unwrap();
+    manifest("unrelated");
+    rig()
+        .current_dir(root)
+        .args(["rm", "probe"])
+        .assert()
+        .success();
+    assert!(!library("installed").exists());
+    assert_eq!(
+        std::fs::read_to_string(library("unrelated")).unwrap(),
+        "keep"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn makefile_library_loads_after_staging_is_removed() {
+    if !have("make") || !have("cc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("Makefile"), "all:\n").unwrap();
+    let source = root.join("vendor/flatlib");
+    write_flat_c_lib(&source);
+    std::fs::write(
+        source.join("Makefile"),
+        "all:\n\t$(CC) -dynamiclib flatlib.c -o \"$(OUT)\"\n",
+    )
+    .unwrap();
+    write_rig_toml(
+        root,
+        "c",
+        "[dependencies.flatlib]\necosystem='c'\npath='vendor/flatlib'\nexpose=true\n",
+    );
+    rig().current_dir(root).arg("sync").assert().success();
+    std::fs::write(
+        root.join("main.c"),
+        "int flatlib_add(int, int); int main(void) { return flatlib_add(7, 35) != 42; }\n",
+    )
+    .unwrap();
+    Command::new("cc")
+        .current_dir(root)
+        .args([
+            "main.c",
+            "-Ltarget/rig/flatlib",
+            "-lflatlib_native",
+            "-Wl,-rpath,@executable_path/target/rig/flatlib",
+            "-o",
+            "host",
+        ])
+        .assert()
+        .success();
+    Command::new(root.join("host"))
+        .current_dir(root)
+        .assert()
+        .success();
+}
+
 #[cfg(unix)]
 #[test]
 fn sync_does_not_overwrite_an_edit_during_a_native_build() {
-    if !have("make") {
+    if !have("make") || !have("cc") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -232,7 +369,7 @@ fn sync_does_not_overwrite_an_edit_during_a_native_build() {
     write_flat_c_lib(&root.join("vendor/flatlib"));
     std::fs::write(
         root.join("vendor/flatlib/Makefile"),
-        "all:\n\t@echo '# external edit' >> ../../Cargo.toml\n\t@touch \"$(OUT)\"\n",
+        "all:\n\t@echo '# external edit' >> ../../Cargo.toml\n\t$(CC) -shared -fPIC flatlib.c -o \"$(OUT)\"\n",
     )
     .unwrap();
     rig()
@@ -438,6 +575,17 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
         "#,
     )
     .unwrap();
+    std::fs::write(
+        boom.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=src/lib.rs");
+            let path = "build-count";
+            let mut count = std::fs::read_to_string(path).unwrap_or_default();
+            count.push('x');
+            std::fs::write(path, count).unwrap();
+        }"#,
+    )
+    .unwrap();
 
     rig().current_dir(root).arg("init").assert().success();
     rig()
@@ -445,6 +593,11 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
         .args(["add", "--rust", "path:vendor/boom"])
         .assert()
         .success();
+    rig().current_dir(root).arg("sync").assert().success();
+    assert_eq!(
+        std::fs::read_to_string(boom.join("build-count")).unwrap(),
+        "x"
+    );
 
     let main_c = root.join("main.c");
     std::fs::write(
