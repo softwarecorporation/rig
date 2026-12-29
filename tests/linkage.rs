@@ -380,13 +380,53 @@ fn makefile_versioned_library_publishes_regular_files_and_loads() {
             "all:\n\t$(CC) {flags} flatlib.c -o \"$(OUT).1\"\n\tln -s \"$(notdir $(OUT)).1\" \"$(OUT)\"\n"
         ),
     );
+    write_rig_toml(
+        root,
+        "c",
+        "[dependencies.flatlib]\necosystem='c'\npath='vendor/flatlib'\n\
+         [dependencies.other]\necosystem='c'\npath='vendor/flatlib'\n\
+         [dependencies.other.expose_opts]\nnative='target/rig/flatlib'\n",
+    );
     rig().current_dir(root).arg("sync").assert().success();
     let native = root.join("target/rig/flatlib");
     let lib = format!("libflatlib_native{}", std::env::consts::DLL_SUFFIX);
-    for file in [native.join(&lib), native.join(format!("{lib}.1"))] {
+    let alias = native.join(&lib);
+    let versioned = native.join(format!("{lib}.1"));
+    let other = native.join(format!("libother_native{}.1", std::env::consts::DLL_SUFFIX));
+    for file in [&alias, &versioned, &other] {
         assert!(file.symlink_metadata().unwrap().is_file(), "{file:?}");
     }
     assert_flatlib_loads(root);
+
+    let unrelated = native.join(format!("{lib}.99"));
+    std::fs::write(&unrelated, "keep").unwrap();
+    let original = versioned.metadata().unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&versioned, readonly).unwrap();
+    rig()
+        .current_dir(root)
+        .args(["rm", "flatlib"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("read-only"));
+    std::fs::set_permissions(&versioned, original).unwrap();
+    assert!(alias.is_file() && versioned.is_file());
+
+    rig()
+        .current_dir(root)
+        .args(["rm", "flatlib"])
+        .assert()
+        .success();
+    assert!(!alias.exists() && !versioned.exists());
+    assert!(other.is_file());
+    rig()
+        .current_dir(root)
+        .args(["rm", "other"])
+        .assert()
+        .success();
+    assert!(!other.exists());
+    assert_eq!(std::fs::read_to_string(unrelated).unwrap(), "keep");
 }
 
 #[cfg(unix)]
@@ -636,6 +676,8 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
         boom.join("src/lib.rs"),
         r#"
         pub fn div(a: i32, b: i32) -> i32 { if b == 0 { panic!("divide by zero") } a / b }
+        extern "C" { fn boom_div(a: i32, b: i32) -> i32; }
+        pub fn nested() -> i32 { unsafe { boom_div(1, 0); } 42 }
         struct Bomb;
         impl Drop for Bomb {
             fn drop(&mut self) { std::panic::panic_any(Bomb); }
@@ -681,6 +723,7 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
             "  printf(\"%d %d|%s|%s\\n\", ok, bad, after_ok ? after_ok : \"(null)\", after_bad ? after_bad : \"(null)\");\n",
             "  if (boom_explode() != 0 || !boom_last_panic()) return 1;\n",
             "  if (boom_div(10, 2) != 5 || boom_last_panic()) return 2;\n",
+            "  if (boom_nested() != 42 || boom_last_panic()) return 3;\n",
             "  return 0;\n}\n"
         ),
     )

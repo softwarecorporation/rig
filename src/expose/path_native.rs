@@ -4,10 +4,11 @@
 //! Build drivers (in order for C/C++): Makefile `$OUT` → CMake → meson → flat sources.
 //! Honest errors when a required toolchain is missing.
 
-use crate::manifest::Dependency;
+use crate::manifest::{Dependency, lock};
 use crate::resolve::ResolvedPackage;
 use crate::util::AppCtx;
 use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -58,7 +59,7 @@ pub fn build_path_git_lib(
 
     let safe = name.replace('-', "_");
     let lib_name = format!("{safe}_native");
-    let staged = crate::manifest::lock::stage_dir(&native_dir)?;
+    let staged = lock::stage_dir(&native_dir)?;
     let dylib = shared_lib_path(&staged, &lib_name);
     // Outside a transaction the staging directory is the live output directory.
     if dylib.is_symlink() {
@@ -76,7 +77,7 @@ pub fn build_path_git_lib(
         _ => unreachable!(),
     }
 
-    if dylib.is_symlink() {
+    let versioned = if dylib.is_symlink() {
         // Keep the versioned file for its SONAME, but give the linker a regular
         // file before macOS edits the install name or the transaction publishes it.
         let link = dylib.read_link()?;
@@ -91,9 +92,12 @@ pub fn build_path_git_lib(
             );
         }
         let alias = tempfile::NamedTempFile::new_in(&staged)?;
-        std::fs::copy(target, alias.path())?;
+        std::fs::copy(&target, alias.path())?;
         alias.persist(&dylib)?;
-    }
+        Some(target)
+    } else {
+        None
+    };
 
     if !dylib.is_file() {
         bail!(
@@ -137,6 +141,7 @@ pub fn build_path_git_lib(
             std::fs::copy(h, staged.join(fname))?;
         }
     }
+    set_versioned_library(&native_dir, name, versioned.as_deref())?;
 
     Ok(PathNativeBuild {
         lib_path: shared_lib_path(&native_dir, &lib_name),
@@ -146,6 +151,93 @@ pub fn build_path_git_lib(
         headers,
         source_root,
     })
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct VersionedLibrary {
+    owners: BTreeSet<String>,
+    sha256: String,
+}
+
+fn versioned_basename(file: &str) -> bool {
+    // Never accept a path, an unversioned link name, or an arbitrary sibling
+    // from the on-disk ownership record.
+    let Some((stem, suffix)) = file.rsplit_once(std::env::consts::DLL_SUFFIX) else {
+        return false;
+    };
+    if stem.is_empty()
+        || !stem
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return false;
+    }
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if cfg!(target_os = "macos") && suffix.is_empty() {
+        return stem.rsplit_once('.').is_some_and(|(_, v)| numeric(v));
+    }
+    suffix
+        .strip_prefix('.')
+        .is_some_and(|v| v.split('.').all(numeric))
+}
+
+fn library_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut digest)?;
+    Ok(hex::encode(digest.finalize()))
+}
+
+// Keep ownership next to the outputs so moving an override cannot redirect a
+// deletion. Multiple link names can refer to the same versioned library.
+pub(super) fn set_versioned_library(dir: &Path, name: &str, target: Option<&Path>) -> Result<()> {
+    let record = dir.join(".rig-versioned.json");
+    if record.is_symlink() {
+        bail!("cannot use symlink {}", record.display());
+    }
+    let mut owned: BTreeMap<String, VersionedLibrary> = match lock::read(&record) {
+        Ok(text) => serde_json::from_str(&text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e.into()),
+    };
+    if !owned.keys().all(|file| versioned_basename(file)) {
+        bail!(
+            "invalid installed versioned library in {}",
+            record.display()
+        );
+    }
+    let next = target
+        .and_then(|path| path.file_name()?.to_str())
+        .filter(|file| versioned_basename(file));
+    let mut changed = false;
+    for (file, library) in &mut owned {
+        if Some(file.as_str()) == next || !library.owners.remove(name) {
+            continue;
+        }
+        changed = true;
+        let path = dir.join(file);
+        if library.owners.is_empty()
+            && path.try_exists()?
+            && path.symlink_metadata()?.is_file()
+            && library_digest(&path)? == library.sha256
+        {
+            lock::remove(&path, false)?;
+        }
+    }
+    if let (Some(file), Some(path)) = (next, target) {
+        let library = owned.entry(file.into()).or_default();
+        library.owners.insert(name.into());
+        library.sha256 = library_digest(path)?;
+    } else if !changed {
+        return Ok(());
+    }
+    owned.retain(|_, library| !library.owners.is_empty());
+    if owned.is_empty() {
+        lock::remove(&record, false)?;
+    } else {
+        lock::write(&record, serde_json::to_string_pretty(&owned)?)?;
+    }
+    Ok(())
 }
 
 fn locate_or_fetch_path_git(
@@ -1002,6 +1094,27 @@ pub fn path_native_meta_comment(name: &str, dep: &Dependency, built: &PathNative
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn only_the_last_owner_removes_an_unchanged_versioned_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join(format!("libcommon{}.1.2", std::env::consts::DLL_SUFFIX));
+        fs::write(&file, "first build").unwrap();
+        set_versioned_library(root, "one", Some(&file)).unwrap();
+        fs::write(&file, "second build").unwrap();
+        set_versioned_library(root, "two", Some(&file)).unwrap();
+        set_versioned_library(root, "two", None).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second build");
+        set_versioned_library(root, "one", None).unwrap();
+        assert!(!file.exists());
+
+        fs::write(&file, "installed").unwrap();
+        set_versioned_library(root, "one", Some(&file)).unwrap();
+        fs::write(&file, "user replacement").unwrap();
+        set_versioned_library(root, "one", None).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "user replacement");
+    }
 
     #[test]
     fn collect_c_sources_depth() {

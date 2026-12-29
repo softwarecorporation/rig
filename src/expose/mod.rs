@@ -538,6 +538,7 @@ pub(crate) fn remove_artifacts(
         if dep.expose {
             let lib_name = match dep.ecosystem.as_str() {
                 "c" | "cpp" | "zig" | "nim" | "v" | "odin" | "hare" => {
+                    path_native::set_versioned_library(&native, name, None)?;
                     Some(format!("{safe}_native"))
                 }
                 "cargo" if ctx.host.language != Language::Rust => {
