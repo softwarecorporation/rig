@@ -99,6 +99,51 @@ fn removing_a_cargo_pin_after_switching_hosts_updates_cargo_toml() {
 }
 
 #[test]
+fn rust_library_sync_preserves_inner_attributes_and_explains_downstream_linkage() {
+    if !std::process::Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skip: cc missing");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='host'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("demo")).unwrap();
+    fs::write(root.join("demo/demo.c"), "int demo(void) { return 1; }\n").unwrap();
+    fs::write(
+        root.join("rig.toml"),
+        "[host]\nlanguage='rust'\n[dependencies.demo]\necosystem='c'\npath='demo'\n",
+    )
+    .unwrap();
+    let build = root.join("build.rs");
+    let original = "fn main() { #![allow(unused_variables)] let unused = 1; }\n";
+    fs::write(&build, original).unwrap();
+
+    rig(root).arg("sync").assert().success();
+    let patched = fs::read_to_string(&build).unwrap();
+    syn::parse_file(&patched).unwrap();
+    let link = patched.find("cargo:rustc-link-arg=-Wl,-rpath,").unwrap();
+    assert!(patched.find("#![allow(unused_variables)]").unwrap() < link);
+    assert!(link < patched.find("let unused").unwrap());
+    let binding = fs::read_to_string(root.join("src/rig_bindings/demo.rs")).unwrap();
+    assert!(binding.contains("downstream binaries"), "{binding}");
+    assert!(binding.contains("their own rpath"), "{binding}");
+    assert!(binding.contains("loader search path"), "{binding}");
+
+    rig(root).args(["rm", "demo"]).assert().success();
+    assert_eq!(fs::read_to_string(build).unwrap(), original);
+}
+
+#[test]
 fn dub_conflicts_do_not_overwrite_project_dependencies_or_publish_earlier_edits() {
     for (file, original) in [
         ("dub.json", "{\"dependencies\":{\"z\":\"~>1\"}}"),

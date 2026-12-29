@@ -627,10 +627,10 @@ thread_local! {{
 
 /// Contain panics at the C ABI boundary: a panic yields `fallback` instead of
 /// unwinding into (or aborting) the foreign caller, and is recorded for
-/// `{prefix}_last_panic`.
+/// `{prefix}_last_panic` while thread-local storage remains available.
 #[allow(dead_code)]
 fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
-    RIG_LAST_PANIC.with(|p| p.borrow_mut().take());
+    let _ = RIG_LAST_PANIC.try_with(|p| p.borrow_mut().take());
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {{
         Ok(value) => value,
         Err(payload) => {{
@@ -645,17 +645,19 @@ fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
                 std::mem::forget(secondary);
             }}
             let msg = std::ffi::CString::new(msg.replace('\0', " ")).unwrap_or_default();
-            RIG_LAST_PANIC.with(|p| *p.borrow_mut() = Some(msg));
+            let _ = RIG_LAST_PANIC.try_with(|p| *p.borrow_mut() = Some(msg));
             fallback
         }}
     }}
 }}
 
 /// Panic message from this thread's most recent call into a wrapped function,
-/// or null if that call did not panic. Valid until the next such call.
+/// or null after a successful call or thread-local teardown. Valid until the next such call.
 #[no_mangle]
 pub extern "C" fn {prefix}_last_panic() -> *const c_char {{
-    RIG_LAST_PANIC.with(|p| p.borrow().as_ref().map_or(std::ptr::null(), |m| m.as_ptr()))
+    RIG_LAST_PANIC
+        .try_with(|p| p.borrow().as_ref().map_or(std::ptr::null(), |m| m.as_ptr()))
+        .unwrap_or(std::ptr::null())
 }}
 "#
     )

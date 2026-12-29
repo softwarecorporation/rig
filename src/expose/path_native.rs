@@ -60,6 +60,10 @@ pub fn build_path_git_lib(
     let lib_name = format!("{safe}_native");
     let staged = crate::manifest::lock::stage_dir(&native_dir)?;
     let dylib = shared_lib_path(&staged, &lib_name);
+    // Outside a transaction the staging directory is the live output directory.
+    if dylib.is_symlink() {
+        bail!("cannot replace symlink {}", dylib.display());
+    }
 
     match eco {
         "zig" => build_zig_shared(&source_root, name, &lib_name, &dylib)?,
@@ -70,6 +74,25 @@ pub fn build_path_git_lib(
         "odin" => build_odin_shared(&source_root, name, &lib_name, &dylib)?,
         "hare" => build_hare_shared(&source_root, name, &lib_name, &dylib)?,
         _ => unreachable!(),
+    }
+
+    if dylib.is_symlink() {
+        // Keep the versioned file for its SONAME, but give the linker a regular
+        // file before macOS edits the install name or the transaction publishes it.
+        let link = dylib.read_link()?;
+        let target = staged.join(&link);
+        if link.has_root()
+            || target.parent() != Some(staged.as_path())
+            || !target.symlink_metadata()?.is_file()
+        {
+            bail!(
+                "native library symlink {} must point to a regular file in the same directory",
+                dylib.display()
+            );
+        }
+        let alias = tempfile::NamedTempFile::new_in(&staged)?;
+        std::fs::copy(target, alias.path())?;
+        alias.persist(&dylib)?;
     }
 
     if !dylib.is_file() {
@@ -309,6 +332,13 @@ fn build_cc_family(
             .current_dir(source_root)
             .status()
             .context("spawn make for path/git native build")?;
+        if out.is_symlink() {
+            // Even a dangling link must not become a fallback compiler's output.
+            if !status.success() {
+                bail!("make failed for `{name}` (status {status})");
+            }
+            return Ok(());
+        }
         if status.success() && out.is_file() {
             return Ok(());
         }

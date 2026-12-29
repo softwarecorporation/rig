@@ -212,9 +212,11 @@ fn build_rs_markers(name: &str) -> (String, String) {
     )
 }
 
-/// Idempotently add link-search + rpath lines for a rig-built native library
+/// Idempotently add link-search and Unix rpath lines for a rig-built native library
 /// to the Rust host's build script (created when absent), between
 /// per-package `rig-link` markers at the top of each top-level `fn main`.
+/// Cargo applies `rustc-link-arg` only to the host package's own link targets.
+/// Downstream binaries using a Rust library host need their own rpath or loader search path.
 pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<()> {
     let Some(path) = build_script_path(root)? else {
         anyhow::bail!(
@@ -235,7 +237,7 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
         .items
         .iter()
         .filter_map(|item| match item {
-            syn::Item::Fn(f) if f.sig.ident == "main" => Some(f.block.brace_token.span.open()),
+            syn::Item::Fn(f) if f.sig.ident == "main" => Some(f),
             _ => None,
         })
         .collect();
@@ -245,7 +247,7 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
             path.display()
         );
     }
-    // Right after the brace, so `fn main() {}` works too. syn strips these prefixes.
+    // syn strips the BOM and shebang before computing spans.
     let prefix_len = text.len() - text.trim_start_matches('\u{feff}').len()
         + script.shebang.as_ref().map_or(0, String::len);
     let rel = native_rel.replace('\\', "/").replace('"', "\\\"");
@@ -260,8 +262,23 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
         block
     };
     // Work backwards so earlier insertions cannot shift later entry points.
-    for brace in mains.into_iter().rev() {
-        out.insert_str(prefix_len + brace.byte_range().end, &block);
+    for main in mains.into_iter().rev() {
+        // syn includes `//!` and `/*! ... */` in the function's inner attributes.
+        // With none, insert right after the brace so `fn main() {}` works too.
+        let anchor = main
+            .attrs
+            .iter()
+            .rfind(|attr| matches!(attr.style, syn::AttrStyle::Inner(_)))
+            .map_or_else(
+                || main.block.brace_token.span.open(),
+                |attr| attr.bracket_token.span.close(),
+            );
+        let mut at = prefix_len + anchor.byte_range().end;
+        // proc_macro2 includes the CR but not the LF in a `//!` span.
+        if out[..at].ends_with('\r') && out[at..].starts_with('\n') {
+            at -= 1;
+        }
+        out.insert_str(at, &block);
     }
     lock::write(&path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(())
@@ -380,6 +397,9 @@ mod helper { pub fn main() {} }
 fn main() {}
 #[cfg(not(unix))]
 fn main() {
+    #![allow(unused_variables)]
+    /*! Build without Unix tools. */
+    //! Keep all inner docs before the link blocks.
     println!("unchanged");
 }
 "##;

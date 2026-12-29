@@ -14,8 +14,9 @@
 //! `usize` len). Niches: `Option<*T>` / `Option<NonNull<_>>` / `NonNull` / `NonZero*`.
 //! `extern "C-unwind"` ≈ `extern "C"`. Frontiers: `docs/AUTOWRAP.md`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use syn::ext::IdentExt;
 
 /// Canonical FFI type used across façade + host binders.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,14 +614,22 @@ fn parse_shared_str_or_bytes(ty_norm: &str) -> Option<SharedBorrow> {
 /// Append one Rust parameter (expanding `&str` / `&[u8]` into ptr + len).
 fn push_param(out: &mut Vec<Param>, name: &str, ty_raw: &str) -> Option<()> {
     // Avoid C/Rust keyword collisions in generated headers
-    let name = match name {
+    let mut name = match name {
+        raw if raw.starts_with("r#") => format!("{}_", plain_ident(raw)),
         "type" | "in" | "out" | "string" | "mod" | "fn" | "let" | "pub" => format!("{name}_"),
         _ => name.to_string(),
     };
     // Expand shared `&str` / `&[u8]` (any lifetime) into (ptr, len).
     // `&mut str` / `&mut [u8]` / `&[T]` (T != u8) stay unfriendly skips.
     let ty_norm = ty_raw.replace(' ', "");
-    if let Some(kind) = parse_shared_str_or_bytes(&ty_norm) {
+    let borrow = parse_shared_str_or_bytes(&ty_norm);
+    while out.iter().any(|param| {
+        param.name == name
+            || (borrow.is_some() && param.name.strip_suffix("_len") == Some(name.as_str()))
+    }) {
+        name.push('_');
+    }
+    if let Some(kind) = borrow {
         let adapt = match kind {
             SharedBorrow::Str => TypeAdapt::StrSlice,
             SharedBorrow::Bytes => TypeAdapt::ByteSlice,
@@ -650,42 +659,61 @@ fn push_param(out: &mut Vec<Param>, name: &str, ty_raw: &str) -> Option<()> {
 /// chain of `pub mod`s, or via a `pub use` at the crate root. Skips items under
 /// `#[cfg(..)]`, `impl`/trait methods, `extern` import blocks, and macro bodies.
 pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
+    let (lib, bare_imports) = lib_entry(crate_root);
     let mut scan = SynScan {
         report: ScanReport {
             source_root: Some(crate_root.to_path_buf()),
             ..Default::default()
         },
         safe: crate_ident(package_name),
+        bare_imports,
         fns: Vec::new(),
         uses: Vec::new(),
+        bindings: BTreeMap::new(),
         active: BTreeSet::new(),
     };
-    let Some(lib) = lib_entry(crate_root) else {
+    let Some(lib) = lib else {
         return scan.report;
     };
     scan.walk_file(&lib, &[], true, lib.parent().unwrap_or(crate_root));
 
+    // Two distinct functions reaching the same glob name make that Rust path
+    // ambiguous. A suffixed C symbol cannot fix an ambiguous Rust callee.
+    let mut claims = BTreeMap::<String, usize>::new();
+    let mut aliases = Vec::new();
+    for found in &scan.fns {
+        let names = scan.root_aliases(&found.path);
+        for name in &names {
+            *claims.entry(plain_ident(name).to_owned()).or_default() += 1;
+        }
+        aliases.push(names);
+    }
     let mut candidates = Vec::new();
-    let fns = std::mem::take(&mut scan.fns);
-    for found in fns {
-        let leaf = found.item.sig.ident.to_string();
-        let mut path = found.module;
-        path.push(leaf.clone());
+    for (found, names) in scan.fns.into_iter().zip(aliases) {
+        let mut path = found.path;
         if !found.public_chain {
-            if let Some(alias) = scan.root_alias(&path) {
+            if let Some(alias) = names
+                .into_iter()
+                .find(|name| claims[plain_ident(name)] == 1)
+            {
                 path = vec![alias];
             } else if found.item.sig.abi.is_none()
-                || exported_symbol(&found.item.attrs, &leaf).is_none()
+                || exported_symbol(&found.item.attrs, &found.item.sig.ident.to_string()).is_none()
             {
                 scan.report.skipped_private += 1;
                 continue;
             }
         }
         let callee = format!("{}::{}", scan.safe, path.join("::"));
+        let export_stem = path
+            .iter()
+            .map(|s| plain_ident(s))
+            .collect::<Vec<_>>()
+            .join("_");
         if let Some(export) = classify_item_fn(
             &found.item,
             &scan.safe,
-            &path.join("_"),
+            &export_stem,
             callee,
             &mut scan.report,
         ) && (found.public_chain
@@ -721,17 +749,29 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
     scan.report
 }
 
+fn plain_ident(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 struct FoundFn {
-    module: Vec<String>,
+    path: Vec<String>,
     public_chain: bool,
     item: syn::ItemFn,
+}
+
+enum BareImports {
+    CrateRoot,
+    CurrentModule,
+    Unknown,
 }
 
 struct SynScan {
     report: ScanReport,
     safe: String,
+    bare_imports: BareImports,
     fns: Vec<FoundFn>,
     uses: Vec<Reexport>,
+    bindings: BTreeMap<Vec<String>, BTreeSet<String>>,
     active: BTreeSet<PathBuf>,
 }
 
@@ -766,6 +806,14 @@ impl SynScan {
         self.active.remove(&key);
     }
 
+    // Explicit value bindings win over globs, even if private or declared later.
+    fn bind(&mut self, module: &[String], ident: &syn::Ident) {
+        self.bindings
+            .entry(module.to_vec())
+            .or_default()
+            .insert(ident.unraw().to_string());
+    }
+
     fn walk_items(
         &mut self,
         items: &[syn::Item],
@@ -776,23 +824,40 @@ impl SynScan {
     ) {
         for item in items {
             match item {
-                syn::Item::Use(u) if is_public(&u.vis) && !has_cfg(&u.attrs) => {
-                    let prefix = if u.leading_colon.is_some() {
-                        Vec::new()
-                    } else {
-                        module.to_vec()
-                    };
-                    self.collect_use_tree(&u.tree, module, prefix);
+                syn::Item::Use(u) => {
+                    // Since 2018, a leading `::` names an external crate.
+                    let public = is_public(&u.vis)
+                        && !has_cfg(&u.attrs)
+                        && (u.leading_colon.is_none()
+                            || matches!(self.bare_imports, BareImports::CrateRoot));
+                    self.collect_use_tree(&u.tree, module, Vec::new(), public);
                 }
                 syn::Item::Fn(f) => {
+                    self.bind(module, &f.sig.ident);
                     if !is_public(&f.vis) || has_cfg(&f.attrs) {
                         continue;
                     }
+                    let mut path = module.to_vec();
+                    path.push(f.sig.ident.to_string());
                     self.fns.push(FoundFn {
-                        module: module.to_vec(),
+                        path,
                         public_chain,
                         item: f.clone(),
                     });
+                }
+                syn::Item::Const(c) => self.bind(module, &c.ident),
+                syn::Item::Static(s) => self.bind(module, &s.ident),
+                syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
+                    self.bind(module, &s.ident);
+                }
+                syn::Item::ForeignMod(block) => {
+                    for item in &block.items {
+                        match item {
+                            syn::ForeignItem::Fn(f) => self.bind(module, &f.sig.ident),
+                            syn::ForeignItem::Static(s) => self.bind(module, &s.ident),
+                            _ => {}
+                        }
+                    }
                 }
                 syn::Item::Impl(imp) => {
                     self.report.skipped_impl_methods += imp
@@ -805,9 +870,9 @@ impl SynScan {
                     if has_cfg(&m.attrs) {
                         continue;
                     }
-                    let name = m.ident.to_string();
+                    let name = m.ident.unraw().to_string();
                     let mut child = module.to_vec();
-                    child.push(name.clone());
+                    child.push(m.ident.to_string());
                     let child_public = public_chain && is_public(&m.vis);
                     let child_dir = dir.join(&name);
                     if let Some((_, items)) = &m.content {
@@ -841,60 +906,99 @@ impl SynScan {
         tree: &syn::UseTree,
         module: &[String],
         mut prefix: Vec<String>,
+        public: bool,
     ) {
-        match tree {
+        let alias = match tree {
             syn::UseTree::Path(p) => {
-                match p.ident.to_string().as_str() {
-                    "self" => {}
-                    "crate" => prefix.clear(),
-                    "super" => {
-                        prefix.pop();
-                    }
-                    seg => prefix.push(seg.to_owned()),
-                }
-                self.collect_use_tree(&p.tree, module, prefix);
+                prefix.push(p.ident.to_string());
+                self.collect_use_tree(&p.tree, module, prefix, public);
+                return;
             }
             syn::UseTree::Group(g) => {
                 for t in &g.items {
-                    self.collect_use_tree(t, module, prefix.clone());
+                    self.collect_use_tree(t, module, prefix.clone(), public);
                 }
+                return;
             }
-            _ => {
-                let alias = match tree {
-                    syn::UseTree::Name(n) => {
-                        prefix.push(n.ident.to_string());
-                        Some(n.ident.to_string())
+            syn::UseTree::Name(n) => {
+                prefix.push(n.ident.to_string());
+                Some(&n.ident)
+            }
+            syn::UseTree::Rename(r) => {
+                prefix.push(r.ident.to_string());
+                Some(&r.rename)
+            }
+            syn::UseTree::Glob(_) => None,
+        };
+        if let Some(ident) = alias {
+            if ident == "_" {
+                return;
+            }
+            self.bind(module, ident);
+        }
+        if !public {
+            return;
+        }
+
+        // Resolve each branch of a group separately: `use {a::f, self::b::g}`
+        // has two different starting points in Rust 2015.
+        let mut source = match prefix.first().map(String::as_str) {
+            Some("self" | "super") => module.to_vec(),
+            Some("crate") => Vec::new(),
+            _ if module.is_empty() => Vec::new(),
+            _ => match self.bare_imports {
+                BareImports::CrateRoot => Vec::new(),
+                BareImports::CurrentModule => module.to_vec(),
+                BareImports::Unknown => return,
+            },
+        };
+        for segment in prefix {
+            match segment.as_str() {
+                "self" | "crate" => {}
+                "super" => {
+                    if source.pop().is_none() {
+                        return;
                     }
-                    syn::UseTree::Rename(r) => {
-                        prefix.push(r.ident.to_string());
-                        Some(r.rename.to_string())
-                    }
-                    syn::UseTree::Glob(_) => None,
-                    _ => unreachable!(),
-                };
-                self.uses.push(Reexport {
-                    source: prefix,
-                    module: module.to_vec(),
-                    alias,
-                });
+                }
+                _ => source.push(segment),
             }
         }
+        self.uses.push(Reexport {
+            source,
+            module: module.to_vec(),
+            alias: alias.map(ToString::to_string),
+        });
     }
 
-    /// Root-level name under which `module::leaf` is re-exported, if any.
-    fn root_alias(&self, path: &[String]) -> Option<String> {
+    /// Root-level names under which `module::leaf` is re-exported, if any.
+    fn root_aliases(&self, path: &[String]) -> Vec<String> {
+        let mut aliases = Vec::new();
         let mut todo = vec![path.to_vec()];
         let mut seen = BTreeSet::new();
         while let Some(path) = todo.pop() {
-            let (leaf, module) = path.split_last()?;
+            let Some((leaf, module)) = path.split_last() else {
+                continue;
+            };
             for edge in &self.uses {
                 let name = match &edge.alias {
-                    Some(alias) if edge.source == path && alias != "_" => alias,
-                    None if edge.source == module => leaf,
+                    Some(alias) if edge.source == path => alias,
+                    None if edge.source == module => {
+                        if self
+                            .bindings
+                            .get(&edge.module)
+                            .is_some_and(|names| names.contains(plain_ident(leaf)))
+                        {
+                            continue;
+                        }
+                        leaf
+                    }
                     _ => continue,
                 };
                 if edge.module.is_empty() {
-                    return Some(name.clone());
+                    if seen.insert(vec![plain_ident(name).to_owned()]) {
+                        aliases.push(name.clone());
+                    }
+                    continue;
                 }
                 let mut next = edge.module.clone();
                 next.push(name.clone());
@@ -903,24 +1007,33 @@ impl SynScan {
                 }
             }
         }
-        None
+        aliases
     }
 }
 
-fn lib_entry(crate_root: &Path) -> Option<PathBuf> {
-    let declared = std::fs::read_to_string(crate_root.join("Cargo.toml"))
+fn lib_entry(crate_root: &Path) -> (Option<PathBuf>, BareImports) {
+    let manifest = std::fs::read_to_string(crate_root.join("Cargo.toml"))
         .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok())
-        .and_then(|t| {
-            t.get("lib")?
-                .get("path")?
-                .as_str()
-                .map(|p| crate_root.join(p))
-        });
-    declared
+        .and_then(|t| t.parse::<toml::Table>().ok());
+    let lib = manifest.as_ref().and_then(|t| t.get("lib"));
+    let package = manifest.as_ref().and_then(|t| t.get("package"));
+    let edition = lib
+        .and_then(|l| l.get("edition"))
+        .or_else(|| package?.get("edition"));
+    let bare_imports = match edition.and_then(toml::Value::as_str) {
+        Some("2015") => BareImports::CrateRoot,
+        Some("2018" | "2021" | "2024") => BareImports::CurrentModule,
+        // Cargo defaults an omitted edition to 2015, not an unresolved inherited one.
+        None if edition.is_none() && package.is_some() => BareImports::CrateRoot,
+        _ => BareImports::Unknown,
+    };
+    let entry = lib
+        .and_then(|l| l.get("path")?.as_str())
+        .map(|p| crate_root.join(p))
         .into_iter()
         .chain([crate_root.join("src/lib.rs"), crate_root.join("lib.rs")])
-        .find(|p| p.is_file())
+        .find(|p| p.is_file());
+    (entry, bare_imports)
 }
 
 fn is_public(vis: &syn::Visibility) -> bool {
@@ -1021,7 +1134,7 @@ fn classify_item_fn(
         report.skipped_unfriendly += 1;
         return None;
     }
-    let name = sig.ident.to_string();
+    let name = sig.ident.unraw().to_string();
     if name == "main" {
         return None;
     }
@@ -1591,6 +1704,51 @@ pub fn not_reexported(x: u64) -> u64 { x }
     }
 
     #[test]
+    fn scanner_keeps_raw_callees_but_normalizes_wrapper_names_before_collisions() {
+        let report = scan_lib(
+            "probe",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"
+pub fn r#type(r#match: u32, match_: u32) -> u32 { r#match + match_ }
+pub mod r#async;
+pub fn async_match() {}
+pub fn async_match_2() {}
+mod imp { pub fn hidden() {} }
+pub use imp::hidden as r#loop;
+#[export_name = "real_symbol"] pub extern "C" fn r#move() {}
+#[unsafe(no_mangle)] pub extern "C" fn r#yield() {}
+"#,
+                ),
+                ("src/async.rs", "pub fn r#match() {}"),
+            ],
+        );
+        let got = callees(&report);
+        for (symbol, callee) in [
+            ("probe_type", "probe::r#type"),
+            ("probe_loop", "probe::r#loop"),
+            ("probe_async_match", "probe::async_match"),
+            ("probe_async_match_2", "probe::async_match_2"),
+            ("probe_async_match_3", "probe::r#async::r#match"),
+            ("real_symbol", "probe::r#move"),
+            ("yield", "probe::r#yield"),
+        ] {
+            assert!(got.contains(&(symbol.into(), callee.into())), "{got:?}");
+        }
+        let params = &report
+            .exports
+            .iter()
+            .find(|e| e.export_name == "probe_type")
+            .unwrap()
+            .params;
+        assert_ne!(params[0].name, params[1].name);
+        assert!(params.iter().all(|p| !p.name.contains('#')));
+        let wrappers = crate::expose::surface::emit_rust_wrappers(&report.exports);
+        syn::parse_file(&wrappers).unwrap();
+    }
+
+    #[test]
     fn scanner_uses_local_signature_for_relative_reexport() {
         let report = scan_lib(
             "probe",
@@ -1610,6 +1768,152 @@ pub use imp::*;
         let f = &report.exports[0];
         assert!(f.params.is_empty(), "{f:?}");
         assert_eq!(f.ret, FfiType::Bool);
+    }
+
+    #[test]
+    fn scanner_uses_crate_root_for_2015_bare_imports_including_default_edition() {
+        for edition in ["edition = \"2015\"", ""] {
+            let manifest = format!("[package]\nname = \"probe\"\nversion = \"0.1.0\"\n{edition}\n");
+            let report = scan_lib(
+                "probe",
+                &[
+                    ("Cargo.toml", &manifest),
+                    (
+                        "src/lib.rs",
+                        r#"
+mod a { pub fn f(x: u32) -> u32 { x } }
+mod b { pub fn g() -> u64 { 0 } }
+mod outer {
+    mod a { pub fn f() -> u16 { 0 } }
+    pub mod imp {
+        mod a { pub fn f() -> bool { true } }
+        mod b { pub fn g() -> u8 { 0 } }
+        pub use {a::f, b::*, self::a::f as local, super::a::f as parent, crate::outer::root};
+    }
+    pub fn root() -> i32 { 0 }
+}
+pub use outer::imp::*;
+"#,
+                    ),
+                ],
+            );
+            let export = |name: &str| {
+                report
+                    .exports
+                    .iter()
+                    .find(|e| e.export_name == name)
+                    .unwrap_or_else(|| panic!("{edition}: {:?}", report.exports))
+            };
+            assert_eq!(export("probe_f").params[0].ty, FfiType::U32);
+            assert_eq!(export("probe_f").ret, FfiType::U32);
+            assert_eq!(export("probe_g").ret, FfiType::U64);
+            assert_eq!(export("probe_local").ret, FfiType::Bool);
+            assert_eq!(export("probe_parent").ret, FfiType::U16);
+            assert_eq!(export("probe_root").ret, FfiType::I32);
+        }
+    }
+
+    #[test]
+    fn scanner_does_not_guess_a_nested_bare_import_when_edition_is_unresolved() {
+        let report = scan_lib(
+            "probe",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = 'probe'\nedition.workspace = true",
+                ),
+                (
+                    "src/lib.rs",
+                    r#"
+mod a { pub fn f(x: u32) -> u32 { x } }
+mod imp {
+    mod a { pub fn f() -> bool { true } pub fn g() {} }
+    pub use {a::f, self::a::g};
+}
+pub use imp::*;
+"#,
+                ),
+            ],
+        );
+        assert_eq!(callees(&report), [("probe_g".into(), "probe::g".into())]);
+    }
+
+    #[test]
+    fn scanner_respects_private_bindings_shadowing_globs_in_either_order() {
+        for items in [
+            "pub use imp::*; fn f() -> bool { true }",
+            "fn f() -> bool { true } pub use imp::*;",
+            "pub use imp::*; use other::{replacement as f};",
+            "use other::replacement as f; pub use imp::*;",
+            "pub use imp::*; const f: u32 = 0;",
+            "pub use imp::*; pub(crate) fn r#f() {}",
+        ] {
+            let src = format!(
+                "mod imp {{ pub fn f(x: u32) -> u32 {{ x }} pub fn keep() {{}} }}
+                 mod other {{ pub fn replacement() {{}} }} {items}"
+            );
+            let report = scan_lib("probe", &[("src/lib.rs", &src)]);
+            assert_eq!(
+                callees(&report),
+                [("probe_keep".into(), "probe::keep".into())],
+                "{items}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_checks_explicit_bindings_at_intermediate_globs() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod imp { pub fn f(x: u32) -> u32 { x } pub fn hidden() {} pub fn g() {} }
+mod other { pub fn replacement() -> u8 { 0 } }
+mod api {
+    fn hidden() {}
+    pub use super::imp::*;
+    pub fn f() -> bool { true }
+    pub use super::other::replacement as g;
+}
+pub use api::*;
+"#,
+            )],
+        );
+        let got = callees(&report);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            report.exports.iter().any(|e| e.export_name == "probe_f"
+                && e.params.is_empty()
+                && e.ret == FfiType::Bool)
+        );
+        assert!(
+            report
+                .exports
+                .iter()
+                .any(|e| e.export_name == "probe_g" && e.ret == FfiType::U8)
+        );
+    }
+
+    #[test]
+    fn scanner_skips_ambiguous_globs_but_keeps_an_unambiguous_alias() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod a { pub fn f(x: u32) -> u32 { x } }
+mod b { pub fn f() -> bool { true } }
+pub use a::*;
+pub use b::*;
+pub use a::f as chosen;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [("probe_chosen".into(), "probe::chosen".into())]
+        );
     }
 
     #[test]

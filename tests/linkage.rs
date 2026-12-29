@@ -306,28 +306,21 @@ fn removing_a_shared_cargo_library_uses_its_installed_name() {
     );
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn makefile_library_loads_after_staging_is_removed() {
-    if !have("make") || !have("cc") {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+#[cfg(unix)]
+fn write_makefile_project(root: &Path, makefile: &str) {
     std::fs::write(root.join("Makefile"), "all:\n").unwrap();
     let source = root.join("vendor/flatlib");
     write_flat_c_lib(&source);
-    std::fs::write(
-        source.join("Makefile"),
-        "all:\n\t$(CC) -dynamiclib flatlib.c -o \"$(OUT)\"\n",
-    )
-    .unwrap();
+    std::fs::write(source.join("Makefile"), makefile).unwrap();
     write_rig_toml(
         root,
         "c",
         "[dependencies.flatlib]\necosystem='c'\npath='vendor/flatlib'\nexpose=true\n",
     );
-    rig().current_dir(root).arg("sync").assert().success();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_flatlib_loads(root: &Path) {
     std::fs::write(
         root.join("main.c"),
         "int flatlib_add(int, int); int main(void) { return flatlib_add(7, 35) != 42; }\n",
@@ -339,7 +332,11 @@ fn makefile_library_loads_after_staging_is_removed() {
             "main.c",
             "-Ltarget/rig/flatlib",
             "-lflatlib_native",
-            "-Wl,-rpath,@executable_path/target/rig/flatlib",
+            if cfg!(target_os = "macos") {
+                "-Wl,-rpath,@executable_path/target/rig/flatlib"
+            } else {
+                "-Wl,-rpath,$ORIGIN/target/rig/flatlib"
+            },
             "-o",
             "host",
         ])
@@ -349,6 +346,78 @@ fn makefile_library_loads_after_staging_is_removed() {
         .current_dir(root)
         .assert()
         .success();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn makefile_library_loads_after_staging_is_removed() {
+    if !have("make") || !have("cc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_makefile_project(root, "all:\n\t$(CC) -dynamiclib flatlib.c -o \"$(OUT)\"\n");
+    rig().current_dir(root).arg("sync").assert().success();
+    assert_flatlib_loads(root);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn makefile_versioned_library_publishes_regular_files_and_loads() {
+    if !have("make") || !have("cc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let flags = if cfg!(target_os = "macos") {
+        "-dynamiclib"
+    } else {
+        "-shared -fPIC -Wl,-soname,$(notdir $(OUT)).1"
+    };
+    write_makefile_project(
+        root,
+        &format!(
+            "all:\n\t$(CC) {flags} flatlib.c -o \"$(OUT).1\"\n\tln -s \"$(notdir $(OUT)).1\" \"$(OUT)\"\n"
+        ),
+    );
+    rig().current_dir(root).arg("sync").assert().success();
+    let native = root.join("target/rig/flatlib");
+    let lib = format!("libflatlib_native{}", std::env::consts::DLL_SUFFIX);
+    for file in [native.join(&lib), native.join(format!("{lib}.1"))] {
+        assert!(file.symlink_metadata().unwrap().is_file(), "{file:?}");
+    }
+    assert_flatlib_loads(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn makefile_rejects_library_symlink_escaping_staging() {
+    if !have("make") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let native = root.join("target/rig/flatlib");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::write(native.join("outside"), "keep").unwrap();
+    // From .rig-save-*/new, neither an existing nor a dangling link may escape.
+    for target in ["../../outside", "../../missing"] {
+        write_makefile_project(root, &format!("all:\n\tln -s {target} \"$(OUT)\"\n"));
+        rig()
+            .current_dir(root)
+            .arg("sync")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("native library symlink"));
+    }
+    assert_eq!(
+        std::fs::read_to_string(native.join("outside")).unwrap(),
+        "keep"
+    );
+    assert!(!native.join("missing").exists());
+    let lib = native.join(format!("libflatlib_native{}", std::env::consts::DLL_SUFFIX));
+    assert!(lib.symlink_metadata().is_err());
+    assert!(!root.join("src/rig_bindings/flatlib.h").exists());
 }
 
 #[cfg(unix)]
