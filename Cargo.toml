@@ -29,7 +29,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"
 syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }
 quote = { version = "1", default-features = false }
-proc-macro2 = { version = "1", default-features = false }
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 toml_edit = "0.22"
 thiserror = "2"
 ureq = { version = "2", features = ["json"] }

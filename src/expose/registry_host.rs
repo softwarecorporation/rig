@@ -143,6 +143,16 @@ pub fn sync_csproj(ctx: &AppCtx) -> Result<PathBuf> {
     }
     let mut body = crate::util::edit::strip_blocks(&text, CSPROJ_BEGIN, CSPROJ_END, false);
     if !items.is_empty() {
+        if !body.contains("</Project>")
+            && let Some(start) = body.find("<Project")
+            && let Some(end) = body[start..].find('>').map(|i| start + i)
+            && let Some(open) = body[start..end].strip_suffix('/')
+            && open
+                .strip_prefix("<Project")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            body.replace_range(start + open.trim_end().len()..=end, "></Project>");
+        }
         let at = body
             .rfind("</Project>")
             .with_context(|| format!("{} has no </Project>", csproj.display()))?;

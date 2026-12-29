@@ -27,7 +27,10 @@ fn scan_declarations(text: &str, cpp: Option<bool>) -> Vec<ExportFn> {
     let mut scopes = Vec::new();
     for part in declarations.split_inclusive(['{', '}', ';']) {
         if let Some(head) = part.strip_suffix('{') {
-            scopes.push(head.trim() == "extern \"C\"");
+            let head = head.trim();
+            let namespace = head.strip_prefix("inline ").unwrap_or(head);
+            let inherited = namespace.starts_with("namespace ") && scopes.last() == Some(&true);
+            scopes.push(head == "extern \"C\"" || inherited);
         } else if part.ends_with('}') {
             scopes.pop();
         } else if let Some(stmt) = part.strip_suffix(';') {
@@ -353,7 +356,10 @@ mod tests {
             &paths[0],
             r#"
             int before(); extern "C" { int c_api();
+                namespace api { int first(); inline namespace v2 { int second(); }
+                    class Hidden { int method(); }; }
                 extern "C++" { int inner(); } int also_c(); }
+            namespace other { int hidden(); }
             int cpp_only(); extern "C" int single(); int after();
         "#,
         )
@@ -361,7 +367,7 @@ mod tests {
         std::fs::write(&paths[1], "int only_cpp();").unwrap();
         let exports = scan_headers_for(&paths, "cpp");
         let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
-        assert_eq!(names, ["c_api", "also_c", "single"]);
+        assert_eq!(names, ["c_api", "first", "second", "also_c", "single"]);
         std::fs::write(&paths[0], "int plain(); static int local();").unwrap();
         assert!(scan_headers_for(&paths, "cpp").is_empty());
         let c = scan_headers_for(&paths, "c");

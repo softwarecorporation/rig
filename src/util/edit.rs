@@ -230,14 +230,21 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
         Err(e) => return Err(e.into()),
     };
     let text = strip_build_rs_link(&text, name);
-    let Some(main_at) = text.find("fn main() {") else {
+    let script = syn::parse_file(&text).with_context(|| format!("parse {}", path.display()))?;
+    let mut mains = script.items.iter().filter_map(|item| match item {
+        syn::Item::Fn(f) if f.sig.ident == "main" => Some(f.block.brace_token.span.open()),
+        _ => None,
+    });
+    let (Some(brace), None) = (mains.next(), mains.next()) else {
         anyhow::bail!(
-            "{} has no `fn main() {{`; cannot add rig link settings for `{name}`",
+            "{} needs exactly one top-level main to link `{name}`",
             path.display()
         );
     };
-    // Right after the brace, so `fn main() {}` works too.
-    let insert_at = main_at + "fn main() {".len();
+    // Right after the brace, so `fn main() {}` works too. syn strips these prefixes.
+    let insert_at = text.len() - text.trim_start_matches('\u{feff}').len()
+        + script.shebang.as_ref().map_or(0, String::len)
+        + brace.byte_range().end;
     let rel = native_rel.replace('\\', "/").replace('"', "\\\"");
     let (begin, end) = build_rs_markers(name);
     let block = format!(
@@ -311,11 +318,14 @@ mod tests {
     #[test]
     fn build_rs_link_block_goes_inside_an_empty_main_and_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        let original = "fn main() {}\n";
+        let original =
+            "// Example: fn main() {}\nconst EXAMPLE: &str = \"fn main() {}\";\nfn main () {}\n";
         std::fs::write(dir.path().join("build.rs"), original).unwrap();
         patch_build_rs_link(dir.path(), "foo", "target/rig/foo").unwrap();
         patch_build_rs_link(dir.path(), "foo", "target/rig/foo").unwrap();
         let patched = std::fs::read_to_string(dir.path().join("build.rs")).unwrap();
+        syn::parse_file(&patched).unwrap();
+        assert!(patched.starts_with(original.trim_end_matches("}\n")));
         assert_eq!(
             patched.matches("rig-link-begin:foo").count(),
             1,

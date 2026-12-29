@@ -657,44 +657,66 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         },
         safe: crate_ident(package_name),
         fns: Vec::new(),
-        root_names: Default::default(),
-        root_globs: Vec::new(),
+        uses: Vec::new(),
+        active: BTreeSet::new(),
     };
     let Some(lib) = lib_entry(crate_root) else {
         return scan.report;
     };
-    let Some(file) = scan.parse(&lib) else {
-        return scan.report;
-    };
-    let dir = lib.parent().unwrap_or(crate_root).to_path_buf();
-    scan.collect_root_uses(&file.items);
-    scan.walk_items(&file.items, &[], true, &dir);
+    scan.walk_file(&lib, &[], true, lib.parent().unwrap_or(crate_root));
 
-    let mut seen = BTreeSet::new();
+    let mut candidates = Vec::new();
     let fns = std::mem::take(&mut scan.fns);
     for found in fns {
         let leaf = found.item.sig.ident.to_string();
-        let (callee_path, export_stem) = if found.public_chain {
-            let mut p = found.module.clone();
-            p.push(leaf.clone());
-            (p.join("::"), p.join("_"))
-        } else if let Some(alias) = scan.root_alias(&found.module, &leaf) {
-            (alias.clone(), alias)
-        } else {
-            scan.report.skipped_private += 1;
-            continue;
-        };
-        let callee = format!("{}::{callee_path}", scan.safe);
+        let mut path = found.module;
+        path.push(leaf.clone());
+        if !found.public_chain {
+            if let Some(alias) = scan.root_alias(&path) {
+                path = vec![alias];
+            } else if found.item.sig.abi.is_none()
+                || exported_symbol(&found.item.attrs, &leaf).is_none()
+            {
+                scan.report.skipped_private += 1;
+                continue;
+            }
+        }
+        let callee = format!("{}::{}", scan.safe, path.join("::"));
         if let Some(export) = classify_item_fn(
             &found.item,
             &scan.safe,
-            &export_stem,
+            &path.join("_"),
             callee,
             &mut scan.report,
-        ) && seen.insert(export.export_name.clone())
+        ) && (found.public_chain
+            || path.len() == 1
+            || export.kind == ExportKind::UpstreamExternC)
         {
-            scan.report.exports.push(export);
+            candidates.push((path.len(), export));
         }
+    }
+    // A real symbol cannot be renamed. Give the next claim to the shallowest
+    // Rust path, and never use a suffix already claimed by another declaration.
+    candidates.sort_by_key(|(depth, e)| (e.kind != ExportKind::UpstreamExternC, *depth));
+    let mut reserved: BTreeSet<_> = candidates
+        .iter()
+        .map(|(_, e)| e.export_name.clone())
+        .collect();
+    let mut seen = BTreeSet::new();
+    for (_, mut export) in candidates {
+        if !seen.insert(export.export_name.clone()) {
+            if export.kind == ExportKind::UpstreamExternC {
+                continue;
+            }
+            for i in 2.. {
+                let name = format!("{}_{i}", export.export_name);
+                if reserved.insert(name.clone()) {
+                    export.export_name = name;
+                    break;
+                }
+            }
+        }
+        scan.report.exports.push(export);
     }
     scan.report
 }
@@ -709,22 +731,39 @@ struct SynScan {
     report: ScanReport,
     safe: String,
     fns: Vec<FoundFn>,
-    /// Root `pub use` re-exports: (source path, exported ident).
-    root_names: Vec<(Vec<String>, String)>,
-    /// Root `pub use path::*` globs.
-    root_globs: Vec<Vec<String>>,
+    uses: Vec<Reexport>,
+    active: BTreeSet<PathBuf>,
+}
+
+struct Reexport {
+    source: Vec<String>,
+    module: Vec<String>,
+    // A glob preserves the leaf name of each direct child.
+    alias: Option<String>,
 }
 
 impl SynScan {
-    fn parse(&mut self, path: &Path) -> Option<syn::File> {
-        let text = std::fs::read_to_string(path).ok()?;
-        match syn::parse_file(&text) {
-            Ok(f) => Some(f),
-            Err(_) => {
-                self.report.parse_errors += 1;
-                None
-            }
+    fn walk_file(&mut self, path: &Path, module: &[String], public_chain: bool, dir: &Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        if !self.active.insert(key.clone()) {
+            self.report.parse_errors += 1;
+            return;
         }
+        match syn::parse_file(&text) {
+            Ok(f) if !has_cfg(&f.attrs) => self.walk_items(
+                &f.items,
+                module,
+                public_chain,
+                dir,
+                path.parent().unwrap_or(dir),
+            ),
+            Ok(_) => {}
+            Err(_) => self.report.parse_errors += 1,
+        }
+        self.active.remove(&key);
     }
 
     fn walk_items(
@@ -733,9 +772,13 @@ impl SynScan {
         module: &[String],
         public_chain: bool,
         dir: &Path,
+        source_dir: &Path,
     ) {
         for item in items {
             match item {
+                syn::Item::Use(u) if is_public(&u.vis) && !has_cfg(&u.attrs) => {
+                    self.collect_use_tree(&u.tree, module, Vec::new());
+                }
                 syn::Item::Fn(f) => {
                     if !is_public(&f.vis) || has_cfg(&f.attrs) {
                         continue;
@@ -763,86 +806,102 @@ impl SynScan {
                     let child_public = public_chain && is_public(&m.vis);
                     let child_dir = dir.join(&name);
                     if let Some((_, items)) = &m.content {
-                        self.walk_items(items, &child, child_public, &child_dir);
+                        let inline = path_attr(&m.attrs).map_or(child_dir, |p| dir.join(p));
+                        self.walk_items(items, &child, child_public, &inline, &inline);
                         continue;
                     }
-                    let file = match path_attr(&m.attrs) {
-                        Some(p) => Some(dir.join(p)),
-                        None => [dir.join(format!("{name}.rs")), child_dir.join("mod.rs")]
+                    if let Some(p) = path_attr(&m.attrs) {
+                        let file = source_dir.join(p);
+                        self.walk_file(
+                            &file,
+                            &child,
+                            child_public,
+                            file.parent().unwrap_or(source_dir),
+                        );
+                    } else if let Some(file) =
+                        [dir.join(format!("{name}.rs")), child_dir.join("mod.rs")]
                             .into_iter()
-                            .find(|p| p.is_file()),
-                    };
-                    let Some(file) = file else { continue };
-                    let Some(parsed) = self.parse(&file) else {
-                        continue;
-                    };
-                    let next_dir = if file.file_name().is_some_and(|f| f == "mod.rs") {
-                        file.parent().unwrap_or(dir).to_path_buf()
-                    } else {
-                        child_dir
-                    };
-                    self.walk_items(&parsed.items, &child, child_public, &next_dir);
+                            .find(|p| p.is_file())
+                    {
+                        self.walk_file(&file, &child, child_public, &child_dir);
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    fn collect_root_uses(&mut self, items: &[syn::Item]) {
-        for item in items {
-            if let syn::Item::Use(u) = item
-                && is_public(&u.vis)
-                && !has_cfg(&u.attrs)
-            {
-                self.collect_use_tree(&u.tree, Vec::new());
-            }
-        }
-    }
-
-    fn collect_use_tree(&mut self, tree: &syn::UseTree, prefix: Vec<String>) {
+    fn collect_use_tree(
+        &mut self,
+        tree: &syn::UseTree,
+        module: &[String],
+        mut prefix: Vec<String>,
+    ) {
         match tree {
             syn::UseTree::Path(p) => {
-                let mut next = prefix;
-                let seg = p.ident.to_string();
-                if !(next.is_empty() && matches!(seg.as_str(), "self" | "crate")) {
-                    next.push(seg);
+                match p.ident.to_string().as_str() {
+                    "self" => prefix = module.to_vec(),
+                    "crate" => prefix.clear(),
+                    "super" => {
+                        if prefix.is_empty() {
+                            prefix = module.to_vec();
+                        }
+                        prefix.pop();
+                    }
+                    seg => prefix.push(seg.to_owned()),
                 }
-                self.collect_use_tree(&p.tree, next);
+                self.collect_use_tree(&p.tree, module, prefix);
             }
-            syn::UseTree::Name(n) => {
-                let mut src = prefix;
-                let name = n.ident.to_string();
-                src.push(name.clone());
-                self.root_names.push((src, name));
-            }
-            syn::UseTree::Rename(r) => {
-                let mut src = prefix;
-                src.push(r.ident.to_string());
-                self.root_names.push((src, r.rename.to_string()));
-            }
-            syn::UseTree::Glob(_) => self.root_globs.push(prefix),
             syn::UseTree::Group(g) => {
                 for t in &g.items {
-                    self.collect_use_tree(t, prefix.clone());
+                    self.collect_use_tree(t, module, prefix.clone());
                 }
+            }
+            _ => {
+                let alias = match tree {
+                    syn::UseTree::Name(n) => {
+                        prefix.push(n.ident.to_string());
+                        Some(n.ident.to_string())
+                    }
+                    syn::UseTree::Rename(r) => {
+                        prefix.push(r.ident.to_string());
+                        Some(r.rename.to_string())
+                    }
+                    syn::UseTree::Glob(_) => None,
+                    _ => unreachable!(),
+                };
+                self.uses.push(Reexport {
+                    source: prefix,
+                    module: module.to_vec(),
+                    alias,
+                });
             }
         }
     }
 
     /// Root-level name under which `module::leaf` is re-exported, if any.
-    fn root_alias(&self, module: &[String], leaf: &str) -> Option<String> {
-        let mut full = module.to_vec();
-        full.push(leaf.to_string());
-        self.root_names
-            .iter()
-            .find(|(src, _)| *src == full)
-            .map(|(_, name)| name.clone())
-            .or_else(|| {
-                self.root_globs
-                    .iter()
-                    .any(|g| g.as_slice() == module)
-                    .then(|| leaf.to_string())
-            })
+    fn root_alias(&self, path: &[String]) -> Option<String> {
+        let mut todo = vec![path.to_vec()];
+        let mut seen = BTreeSet::new();
+        while let Some(path) = todo.pop() {
+            let (leaf, module) = path.split_last()?;
+            for edge in &self.uses {
+                let name = match &edge.alias {
+                    Some(alias) if edge.source == path && alias != "_" => alias,
+                    None if edge.source == module => leaf,
+                    _ => continue,
+                };
+                if edge.module.is_empty() {
+                    return Some(name.clone());
+                }
+                let mut next = edge.module.clone();
+                next.push(name.clone());
+                if seen.insert(next.clone()) {
+                    todo.push(next);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -964,18 +1023,24 @@ fn classify_item_fn(
     if name == "main" {
         return None;
     }
-    let abi_c = match &sig.abi {
-        None => false,
-        Some(abi) => match abi.name.as_ref().map(|n| n.value()) {
-            None => true, // bare `extern` = "C"
-            Some(n) if matches!(n.as_str(), "C" | "C-unwind") => true,
-            Some(n) if n == "Rust" => false,
-            Some(_) => {
-                report.skipped_unfriendly += 1;
-                return None;
-            }
-        },
+    let abi = sig.abi.as_ref().map(|a| {
+        a.name
+            .as_ref()
+            .map_or_else(|| "C".to_string(), syn::LitStr::value)
+    });
+    let symbol = match abi.as_deref() {
+        None | Some("Rust") => None,
+        Some("C" | "C-unwind") => exported_symbol(&f.attrs, &name),
+        Some(_) => {
+            report.skipped_unfriendly += 1;
+            return None;
+        }
     };
+    // A non-unwinding C callee aborts on panic before the wrapper can catch it.
+    if abi.as_deref() == Some("C") && symbol.is_none() {
+        report.skipped_unfriendly += 1;
+        return None;
+    }
 
     let mut params = Vec::new();
     for (idx, arg) in sig.inputs.iter().enumerate() {
@@ -992,18 +1057,20 @@ fn classify_item_fn(
             return None;
         }
     }
-    let ret_raw = match &sig.output {
-        syn::ReturnType::Default => "()".to_string(),
-        syn::ReturnType::Type(_, t) => tokens(t),
-    };
-    let Some((ret, ret_adapt)) = parse_ffi_type_adapted(&ret_raw) else {
+    let Some((ret, ret_adapt)) = (match &sig.output {
+        syn::ReturnType::Default => Some((FfiType::Void, TypeAdapt::Identity)),
+        syn::ReturnType::Type(_, t) if matches!(t.as_ref(), syn::Type::Tuple(tuple) if tuple.elems.is_empty()) => {
+            Some((FfiType::Void, TypeAdapt::Identity))
+        }
+        syn::ReturnType::Type(_, t) => parse_ffi_type_adapted(&tokens(t)),
+    }) else {
         report.skipped_unfriendly += 1;
         return None;
     };
     let is_unsafe = sig.unsafety.is_some();
 
     // Upstream already exports an unmangled C symbol: the façade links it through.
-    if abi_c && let Some(symbol) = exported_symbol(&f.attrs, &name) {
+    if let Some(symbol) = symbol {
         return Some(ExportFn {
             export_name: symbol,
             rust_callee: Some(callee),
@@ -1519,6 +1586,61 @@ pub fn not_reexported(x: u64) -> u64 { x }
                 .any(|(e, _)| e.contains("unreachable") || e.contains("not_reexported")),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn scanner_resolves_redirected_files_and_reexports_without_leaking_private_items() {
+        let report = scan_lib(
+            "probe",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"
+mod outer;
+mod api { pub use crate::outer::child::value as visible; }
+mod forwarded { pub use super::api::*; }
+pub use forwarded::*;
+pub mod platform;
+pub mod a { pub fn b() {} }
+pub fn a_b() {}
+pub fn a_b_2() {}
+pub extern "C" fn aborts() {}
+pub extern "C-unwind" fn unwinds() {}
+"#,
+                ),
+                (
+                    "src/outer.rs",
+                    "#[path = \"other/helper.rs\"] pub mod child;",
+                ),
+                (
+                    "src/other/helper.rs",
+                    r#"
+pub fn value() {}
+pub fn hidden() {}
+pub mod nested;
+"#,
+                ),
+                (
+                    "src/other/nested.rs",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn from_hidden() {}",
+                ),
+                ("src/platform.rs", "#![cfg(any())]\npub fn disabled() {}"),
+            ],
+        );
+        let got = callees(&report);
+        let has = |export: &str, callee: &str| got.iter().any(|(e, c)| e == export && c == callee);
+        assert!(has("probe_visible", "probe::visible"), "{got:?}");
+        assert!(has("probe_a_b", "probe::a_b"));
+        assert!(has("probe_a_b_2", "probe::a_b_2"));
+        assert!(has("probe_a_b_3", "probe::a::b"));
+        assert!(has("probe_unwinds", "probe::unwinds"));
+        assert!(
+            report
+                .exports
+                .iter()
+                .any(|e| e.export_name == "from_hidden" && e.kind == ExportKind::UpstreamExternC)
+        );
+        assert_eq!(got.len(), 6, "{got:?}");
     }
 
     #[test]

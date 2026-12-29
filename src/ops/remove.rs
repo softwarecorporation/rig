@@ -24,7 +24,7 @@ fn remove(args: &RemoveArgs, g: &Globals) -> Result<u8> {
             continue;
         }
         ctx.lock.remove(name);
-        if removed.ecosystem == "cargo" && ctx.host.language == crate::detect::Language::Rust {
+        if removed.ecosystem == "cargo" {
             edit::cargo_remove_dep(&ctx.root.join("Cargo.toml"), name)?;
         }
         expose::remove_artifacts(&ctx, name, &removed.ecosystem, Some(&removed))?;

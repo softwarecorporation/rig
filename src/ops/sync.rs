@@ -41,6 +41,12 @@ fn sync(g: &Globals) -> Result<u8> {
     }
     if ctx.host.language == crate::detect::Language::CSharp {
         expose::registry_host::clear_disabled_csproj(&ctx)?;
+    } else if ctx.host.language == crate::detect::Language::D {
+        for (name, dep) in &ctx.manifest.dependencies {
+            if dep.ecosystem == "d" && (!ctx.manifest.expose.enabled || !dep.expose) {
+                expose::registry_host::remove_dub_dep(&ctx.root, name)?;
+            }
+        }
     }
     let outs = expose::resync_all(&ctx)?;
     println!("synced {} expose artifact(s)", outs.len());
