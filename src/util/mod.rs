@@ -46,10 +46,15 @@ pub fn load_ctx(globals: &Globals, require_manifest: bool) -> Result<AppCtx> {
         (Manifest::default(), host)
     };
 
-    let lock = if lock_path.is_file() {
-        Lockfile::load(&lock_path).unwrap_or_default()
-    } else {
-        Lockfile::default()
+    let lock = match Lockfile::load(&lock_path) {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Lockfile::default()
+        }
+        result => result?,
     };
 
     Ok(AppCtx {

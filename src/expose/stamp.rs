@@ -27,7 +27,7 @@ pub fn write_stamp(ctx: &AppCtx) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, compute(ctx))?;
+    crate::manifest::lock::write(&path, compute(ctx))?;
     Ok(())
 }
 

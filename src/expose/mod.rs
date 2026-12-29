@@ -19,7 +19,7 @@ pub mod zig_export_scan;
 pub mod zig_host;
 
 use crate::detect::Language;
-use crate::manifest::{Dependency, Manifest};
+use crate::manifest::{Dependency, Manifest, lock};
 use crate::resolve::ResolvedPackage;
 use crate::util::AppCtx;
 use anyhow::{Result, bail};
@@ -86,8 +86,9 @@ fn expose_one(
         .and_then(|o| o.out.clone())
         .unwrap_or_else(|| default_out(&ctx.manifest, name, consumer));
 
-    let out_path = ctx.root.join(&out_rel);
-    crate::util::ensure_parent(&out_path)?;
+    let destination = ctx.root.join(&out_rel);
+    crate::util::ensure_parent(&destination)?;
+    let out_path = lock::stage(&destination)?;
 
     match (host, dep.ecosystem.as_str()) {
         (Language::Rust, "cargo") => {
@@ -110,12 +111,7 @@ fn expose_one(
                 &native_rel,
                 &built.artifacts.exports,
             )?;
-            if let Some(parent) = out_path.parent() {
-                let _ = std::fs::copy(
-                    &built.artifacts.header,
-                    parent.join(built.artifacts.header.file_name().unwrap()),
-                );
-            }
+            copy_header_beside(&out_path, &built.artifacts.header)?;
             let build_zig = ctx.root.join("build.zig");
             if build_zig.exists() {
                 crate::util::edit::patch_build_zig_link(
@@ -137,7 +133,7 @@ fn expose_one(
                 &native_rel,
                 &built.artifacts.exports,
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         (Language::C | Language::Cpp, "cargo") => {
             let built = native::build_cargo_cdylib(ctx, name, resolved, dep)?;
@@ -150,7 +146,7 @@ fn expose_one(
                 &built.artifacts.lib_name,
                 &native_rel,
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         (Language::CSharp, "cargo") => {
             let built = native::build_cargo_cdylib(ctx, name, resolved, dep)?;
@@ -163,7 +159,7 @@ fn expose_one(
                 &native_rel,
                 &built.artifacts.exports,
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         (Language::D, "cargo") => {
             let built = native::build_cargo_cdylib(ctx, name, resolved, dep)?;
@@ -176,7 +172,7 @@ fn expose_one(
                 &native_rel,
                 &built.artifacts.exports,
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         (Language::V, "cargo") => {
             let built = native::build_cargo_cdylib(ctx, name, resolved, dep)?;
@@ -189,7 +185,7 @@ fn expose_one(
                 &native_rel,
                 &built.artifacts.exports,
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         (Language::Odin, "cargo") => {
             let built = native::build_cargo_cdylib(ctx, name, resolved, dep)?;
@@ -202,7 +198,7 @@ fn expose_one(
                 &native_rel,
                 &built.artifacts.exports,
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         (Language::Hare, "cargo") => {
             let built = native::build_cargo_cdylib(ctx, name, resolved, dep)?;
@@ -215,7 +211,7 @@ fn expose_one(
                 &native_rel,
                 &built.artifacts.exports,
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         // Path/git non-cargo: real build+link when feasible (c/cpp/zig/nim/v/odin/hare).
         (Language::C | Language::Cpp, eco)
@@ -239,7 +235,7 @@ fn expose_one(
                             } else {
                                 fname.to_string()
                             };
-                            let _ = std::fs::copy(h, parent.join(&dest_name));
+                            std::fs::copy(h, parent.join(&dest_name))?;
                             include_names.push(dest_name);
                         }
                     }
@@ -380,7 +376,7 @@ fn expose_one(
                 &built.lib_path,
                 &ts_manifest_rel(ctx),
             )?;
-            copy_header_beside(&out_path, &built.artifacts.header);
+            copy_header_beside(&out_path, &built.artifacts.header)?;
         }
         (Language::TypeScript, eco)
             if matches!(eco, "c" | "cpp" | "zig" | "nim" | "v" | "odin" | "hare") =>
@@ -421,7 +417,7 @@ fn expose_one(
     }
 
     Ok(Some(ExposeResult {
-        out: out_path,
+        out: destination,
         consumer,
     }))
 }
@@ -433,12 +429,14 @@ fn native_rel_for(ctx: &AppCtx, name: &str, dep: &Dependency) -> String {
         .unwrap_or_else(|| format!("{}/{}", ctx.manifest.expose.build_dir, name))
 }
 
-fn copy_header_beside(out_path: &std::path::Path, header: &std::path::Path) {
+fn copy_header_beside(out_path: &std::path::Path, header: &std::path::Path) -> Result<()> {
     if let Some(parent) = out_path.parent()
         && let Some(fname) = header.file_name()
+        && parent.join(fname) != header
     {
-        let _ = std::fs::copy(header, parent.join(fname));
+        std::fs::copy(header, parent.join(fname))?;
     }
+    Ok(())
 }
 
 fn default_out(manifest: &Manifest, name: &str, consumer: Language) -> String {
@@ -478,9 +476,7 @@ fn write_mod_rs(ctx: &AppCtx) -> Result<()> {
         return Ok(());
     }
     let mut mods = Vec::new();
-    for ent in std::fs::read_dir(&dir)? {
-        let ent = ent?;
-        let path = ent.path();
+    for path in lock::entries(&dir)? {
         if path.extension().and_then(|e| e.to_str()) == Some("rs")
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             && stem != "mod"
@@ -494,8 +490,7 @@ fn write_mod_rs(ctx: &AppCtx) -> Result<()> {
         body.push_str(&format!("pub mod {m};\n"));
         body.push_str(&format!("pub use {m}::*;\n"));
     }
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("mod.rs"), body)?;
+    lock::write(&dir.join("mod.rs"), body)?;
     Ok(())
 }
 
@@ -520,23 +515,11 @@ pub(crate) fn remove_artifacts(
     let safe = name.replace('-', "_");
     let dir = ctx.root.join(&ctx.manifest.expose.dir);
     for ext in ["rs", "zig", "nim", "h", "cs", "v", "d", "odin", "ha", "ts"] {
-        let p = dir.join(format!("{safe}.{ext}"));
-        if p.exists() {
-            let _ = std::fs::remove_file(&p);
-        }
-        let p2 = dir.join(format!("{safe}_bindings.{ext}"));
-        if p2.exists() {
-            let _ = std::fs::remove_file(&p2);
-        }
+        lock::remove(&dir.join(format!("{safe}.{ext}")), false)?;
+        lock::remove(&dir.join(format!("{safe}_bindings.{ext}")), false)?;
     }
-    let own_manifest = dir.join(format!("{safe}.ffi.json"));
-    if own_manifest.exists() {
-        let _ = std::fs::remove_file(&own_manifest);
-    }
-    let shim = shim::shim_dir(ctx, name);
-    if shim.exists() {
-        let _ = std::fs::remove_dir_all(&shim);
-    }
+    lock::remove(&dir.join(format!("{safe}.ffi.json")), false)?;
+    lock::remove(&shim::shim_dir(ctx, name), true)?;
     let default_dir = ctx.root.join(&ctx.manifest.expose.build_dir).join(name);
     if let Some(dep) = removed
         && let native = ctx.root.join(native_rel_for(ctx, name, dep))
@@ -550,12 +533,10 @@ pub(crate) fn remove_artifacts(
             )
         {
             let lib = path_native::shared_lib_path(&native, &format!("{safe}_native"));
-            if lib.try_exists()? {
-                std::fs::remove_file(lib)?;
-            }
+            lock::remove(&lib, false)?;
         }
-    } else if default_dir.exists() {
-        std::fs::remove_dir_all(&default_dir)?;
+    } else {
+        lock::remove(&default_dir, true)?;
     }
     write_mod_rs(ctx)?;
     ts_host::write_ts_manifest(ctx)?;

@@ -15,7 +15,7 @@
 //! warning rather than mis-bound.
 
 use crate::detect::Language as HostLanguage;
-use crate::manifest::Dependency;
+use crate::manifest::{Dependency, lock};
 use crate::util::AppCtx;
 use anyhow::{Context, Result, bail};
 use equilibrium_ffi::{GeneratedImport, ImportOptions, generate_imports};
@@ -86,10 +86,11 @@ pub fn write_ts_manifest(ctx: &AppCtx) -> Result<()> {
         }
         let safe = name.replace('-', "_");
         let own = dir.join(format!("{safe}.ffi.json"));
-        let Ok(text) = std::fs::read_to_string(&own) else {
+        let text = match lock::read(&own) {
             // Not exposed in this checkout yet (a fresh `rig add` before
             // `rig sync`); the host has no bindings for it either.
-            continue;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            value => value?,
         };
         let manifest: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("parse {}", own.display()))?;
@@ -116,9 +117,7 @@ pub fn write_ts_manifest(ctx: &AppCtx) -> Result<()> {
     }
 
     if functions.is_empty() {
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
+        lock::remove(&path, false)?;
         return Ok(());
     }
 
@@ -129,7 +128,7 @@ pub fn write_ts_manifest(ctx: &AppCtx) -> Result<()> {
         "system_libraries": [],
     });
     let text = format!("{}\n", serde_json::to_string_pretty(&merged)?);
-    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+    lock::write(&path, text).with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 

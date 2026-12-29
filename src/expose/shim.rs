@@ -140,6 +140,10 @@ pub fn ensure_shim(
 ) -> Result<ShimArtifacts> {
     let out_dir = native_out_dir(ctx, name);
     std::fs::create_dir_all(&out_dir)?;
+    let out_dir = crate::manifest::lock::stage_dir(&out_dir)?;
+    let shim = shim_dir(ctx, name);
+    crate::util::ensure_parent(&shim)?;
+    let dir = crate::manifest::lock::stage(&shim)?;
 
     // Passthrough: upstream already ships a cdylib — build it directly.
     if let Some(path) = resolve_dep_path(&ctx.root, resolved, dep) {
@@ -147,9 +151,8 @@ pub fn ensure_shim(
         if crate_has_cdylib(&manifest) {
             let lib_name = lib_name_from_cargo(&manifest, name);
             let (header_path, exports) = write_passthrough_header(&out_dir, name, &lib_name)?;
-            let dir = shim_dir(ctx, name);
             std::fs::create_dir_all(&dir)?;
-            let _ = std::fs::copy(&header_path, dir.join(header_path.file_name().unwrap()));
+            std::fs::copy(&header_path, dir.join(header_path.file_name().unwrap()))?;
             std::fs::write(
                 dir.join("PASSTHROUGH"),
                 format!("upstream cdylib at {}\n", path.display()),
@@ -166,7 +169,6 @@ pub fn ensure_shim(
         }
     }
 
-    let dir = shim_dir(ctx, name);
     std::fs::create_dir_all(dir.join("src")).with_context(|| format!("mkdir {}", dir.display()))?;
 
     let lib_name = format!("{}_ffi", crate_ident(name));
@@ -259,14 +261,14 @@ path = "src/lib.rs"
     std::fs::write(dir.join("src/lib.rs"), &lib_rs)?;
     let header_path = dir.join(format!("{lib_name}.h"));
     std::fs::write(&header_path, &header)?;
-    let _ = write_surface_json(
+    write_surface_json(
         &dir.join("surface.json"),
         name,
         version,
         &lib_name,
         &exports,
         &scan,
-    );
+    )?;
 
     Ok(ShimArtifacts {
         shim_dir: dir,
@@ -1289,14 +1291,16 @@ pub fn install_artifacts(artifacts: &ShimArtifacts, target_dir: &Path) -> Result
         let hdr_dest = artifacts
             .out_dir
             .join(artifacts.header.file_name().unwrap());
-        std::fs::copy(&artifacts.header, &hdr_dest)?;
+        if artifacts.header != hdr_dest {
+            std::fs::copy(&artifacts.header, &hdr_dest)?;
+        }
         if let Some(pkg) = artifacts.shim_dir.file_name() {
-            let _ = std::fs::copy(
-                &artifacts.header,
-                artifacts
-                    .out_dir
-                    .join(format!("{}.h", pkg.to_string_lossy())),
-            );
+            let alias = artifacts
+                .out_dir
+                .join(format!("{}.h", pkg.to_string_lossy()));
+            if alias != hdr_dest {
+                std::fs::copy(&artifacts.header, alias)?;
+            }
         }
     }
     Ok(dest)

@@ -2,39 +2,137 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
 // Exposure runs synchronously, including helpers that only receive a file path.
 // Let subsequent packages see pending edits without publishing them to host tools.
 thread_local! {
-    static PENDING: RefCell<Option<BTreeMap<PathBuf, String>>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn read(path: &Path) -> std::io::Result<String> {
-    PENDING
-        .with_borrow(|pending| pending.as_ref()?.get(path).cloned())
-        .map_or_else(|| fs::read_to_string(path), Ok)
+#[derive(Default)]
+struct Pending {
+    inputs: BTreeMap<PathBuf, Option<String>>,
+    dirs: BTreeMap<PathBuf, TempDir>,
+    removed: BTreeSet<PathBuf>,
 }
 
-pub(crate) fn write(path: &Path, text: String) -> std::io::Result<()> {
-    PENDING.with_borrow_mut(|pending| {
-        if let Some(files) = pending {
-            files.insert(path.to_owned(), text);
-            Ok(())
-        } else {
-            fs::write(path, text)
+impl Pending {
+    // Staging beside the destination keeps renames on one volume, even for a
+    // shared native output directory outside the host checkout.
+    fn dir(&mut self, parent: &Path) -> io::Result<PathBuf> {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.dirs.entry(parent.into()) {
+            let dir = tempfile::Builder::new()
+                .prefix(".rig-save-")
+                .tempdir_in(parent)?;
+            fs::create_dir(dir.path().join("new"))?;
+            fs::create_dir(dir.path().join("old"))?;
+            entry.insert(dir);
         }
+        Ok(self.dirs[parent].path().join("new"))
+    }
+
+    fn staged(&self, path: &Path) -> Option<PathBuf> {
+        let dir = self.dirs.get(path.parent()?)?;
+        Some(dir.path().join("new").join(path.file_name()?))
+    }
+}
+
+pub(crate) fn stage_dir(dir: &Path) -> io::Result<PathBuf> {
+    PENDING.with_borrow_mut(|pending| match pending {
+        Some(files) => files.dir(dir),
+        None => Ok(dir.to_owned()),
+    })
+}
+
+pub(crate) fn stage(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    Ok(stage_dir(path.parent().ok_or(ErrorKind::InvalidInput)?)?.join(name))
+}
+
+pub(crate) fn read(path: &Path) -> io::Result<String> {
+    PENDING.with_borrow_mut(|pending| {
+        let Some(files) = pending else {
+            return fs::read_to_string(path);
+        };
+        if let Some(staged) = files.staged(path)
+            && staged.try_exists()?
+        {
+            return fs::read_to_string(staged);
+        }
+        if files.removed.contains(path) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let input = match files.inputs.entry(path.to_owned()) {
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(original(path)?),
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        };
+        input.clone().ok_or_else(|| ErrorKind::NotFound.into())
+    })
+}
+
+pub(crate) fn write(path: &Path, text: String) -> io::Result<()> {
+    fs::write(stage(path)?, text)
+}
+
+pub(crate) fn remove(path: &Path, directory: bool) -> io::Result<()> {
+    PENDING.with_borrow_mut(|pending| {
+        let exists = path.try_exists()?;
+        if exists && (path.is_symlink() || path.is_dir() != directory) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("unexpected artifact type: {}", path.display()),
+            ));
+        }
+        let delete = if directory {
+            fs::remove_dir_all::<&Path>
+        } else {
+            fs::remove_file::<&Path>
+        };
+        if let Some(files) = pending {
+            if let Some(staged) = files.staged(path)
+                && staged.try_exists()?
+            {
+                delete(&staged)?;
+            }
+            if exists {
+                files.dir(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
+                files.removed.insert(path.into());
+            }
+        } else if exists {
+            delete(path)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn entries(dir: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let mut entries = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    PENDING.with_borrow(|pending| {
+        if let Some(files) = pending
+            && let Some(work) = files.dirs.get(dir)
+        {
+            entries.retain(|p| !files.removed.contains(p));
+            for entry in fs::read_dir(work.path().join("new"))? {
+                entries.insert(dir.join(entry?.file_name()));
+            }
+        }
+        Ok(entries)
     })
 }
 
 #[derive(Serialize, Deserialize)]
 struct Change {
     path: PathBuf,
+    work: PathBuf,
     before: Option<String>,
-    after: String,
+    after: Option<String>,
 }
 
 fn original(path: &Path) -> std::io::Result<Option<String>> {
@@ -45,28 +143,68 @@ fn original(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
-fn replace(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_file_name(format!(".rig-save-{}", std::process::id()));
-    let mut file = File::create_new(&tmp)?;
-    let result = (|| {
-        if let Ok(meta) = path.metadata() {
-            ensure!(
-                !meta.permissions().readonly(),
-                "{} is read-only",
-                path.display()
-            );
-            file.set_permissions(meta.permissions())?;
-        }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+// Keep the bytes in the sibling backup, never in a potentially huge JSON journal.
+fn fingerprint(path: &Path) -> Result<Option<String>> {
+    ensure!(
+        !path.is_symlink(),
+        "cannot replace symlink {}",
+        path.display()
+    );
+    if !path.try_exists()? {
+        return Ok(None);
     }
-    result
+    let mut digest = Sha256::new();
+    for entry in walkdir::WalkDir::new(path).sort_by_file_name() {
+        let entry = entry?;
+        let rel = entry
+            .path()
+            .strip_prefix(path)?
+            .as_os_str()
+            .as_encoded_bytes();
+        digest.update(rel.len().to_le_bytes());
+        digest.update(rel);
+        if entry.file_type().is_dir() {
+            digest.update(b"dir");
+        } else if entry.file_type().is_symlink() {
+            digest.update(b"link");
+            digest.update(fs::read_link(entry.path())?.as_os_str().as_encoded_bytes());
+        } else {
+            ensure!(
+                entry.file_type().is_file(),
+                "unsupported artifact: {}",
+                entry.path().display()
+            );
+            digest.update(b"file");
+            digest.update(entry.metadata()?.len().to_le_bytes());
+            io::copy(&mut File::open(entry.path())?, &mut digest)?;
+        }
+    }
+    Ok(Some(hex::encode(digest.finalize())))
+}
+
+impl Change {
+    fn slot(&self, which: &str) -> PathBuf {
+        self.work.join(which).join(self.path.file_name().unwrap())
+    }
+
+    fn publish(&self) -> Result<()> {
+        ensure!(
+            fingerprint(&self.path)? == self.before,
+            "{} changed during save",
+            self.path.display()
+        );
+        if self.before.is_some() {
+            if self.after.is_some() && self.path.is_file() {
+                fs::copy(&self.path, self.slot("old"))?;
+            } else {
+                fs::rename(&self.path, self.slot("old"))?;
+            }
+        }
+        if self.after.is_some() {
+            fs::rename(self.slot("new"), &self.path)?;
+        }
+        Ok(())
+    }
 }
 
 fn recover(journal: &Path) -> Result<()> {
@@ -74,42 +212,84 @@ fn recover(journal: &Path) -> Result<()> {
         return Ok(());
     };
     let changes: Vec<Change> = serde_json::from_str(&text)?;
-    for change in changes.into_iter().rev() {
-        let current = original(&change.path)?;
+    for change in changes.iter().rev() {
+        let old = change.slot("old");
+        let new = change.slot("new");
+        if !old.try_exists()? && (change.before.is_some() || new.try_exists()?) {
+            continue;
+        }
+        let current = fingerprint(&change.path)?;
         if current == change.before {
             continue;
         }
         ensure!(
-            current.as_ref() == Some(&change.after),
+            (current == change.after || current.is_none()) && fingerprint(&old)? == change.before,
             "{} changed during interrupted save; check {}",
             change.path.display(),
             journal.display()
         );
-        match change.before {
-            Some(text) => replace(&change.path, &text)?,
-            None => fs::remove_file(change.path)?,
+        if current.is_some() {
+            fs::rename(&change.path, new)?;
+        }
+        if change.before.is_some() {
+            fs::rename(old, &change.path)?;
         }
     }
     fs::remove_file(journal)?;
+    for change in changes {
+        let _ = fs::remove_dir_all(change.work);
+    }
     Ok(())
 }
 
-fn commit(root: &Path, journal: &Path, files: BTreeMap<PathBuf, String>) -> Result<()> {
+fn commit(root: &Path, journal: &Path, files: Pending) -> Result<()> {
     let mut changes = Vec::new();
-    for (path, after) in files {
-        let before = original(&path).with_context(|| format!("read {}", path.display()))?;
-        if before.as_ref() != Some(&after) {
+    let mut paths = files.removed.clone();
+    for (parent, work) in &files.dirs {
+        for entry in fs::read_dir(work.path().join("new"))? {
+            paths.insert(parent.join(entry?.file_name()));
+        }
+    }
+    for path in paths {
+        let staged = files.staged(&path).context("missing staging directory")?;
+        let before = fingerprint(&path)?;
+        let after = fingerprint(&staged)?;
+        if before == after {
+            continue;
+        }
+        if before.is_some() {
+            let meta = path.metadata()?;
             ensure!(
-                !path.is_symlink(),
-                "cannot atomically replace symlink {}",
+                !meta.permissions().readonly(),
+                "{} is read-only",
                 path.display()
             );
-            changes.push(Change {
-                path,
-                before,
-                after,
-            });
+            if after.is_some() {
+                ensure!(
+                    path.is_dir() == staged.is_dir(),
+                    "unexpected artifact type: {}",
+                    path.display()
+                );
+                fs::set_permissions(&staged, meta.permissions())?;
+            }
         }
+        if staged.is_file() {
+            File::options().write(true).open(&staged)?.sync_all()?;
+        }
+        let work = files.dirs[path.parent().unwrap()].path().to_owned();
+        changes.push(Change {
+            path,
+            work,
+            before,
+            after,
+        });
+    }
+    for (path, input) in &files.inputs {
+        ensure!(
+            original(path)? == *input,
+            "{} changed during transaction",
+            path.display()
+        );
     }
     if changes.is_empty() {
         return Ok(());
@@ -118,15 +298,25 @@ fn commit(root: &Path, journal: &Path, files: BTreeMap<PathBuf, String>) -> Resu
     changes.sort_by_key(|c| {
         c.path != root.join(super::MANIFEST_FILE) && c.path != root.join(super::LOCK_FILE)
     });
-    replace(journal, &serde_json::to_string(&changes)?)?;
+    let mut undo = tempfile::NamedTempFile::new_in(journal.parent().unwrap())?;
+    serde_json::to_writer(&mut undo, &changes)?;
+    undo.flush()?;
+    undo.as_file().sync_all()?;
+    undo.persist_noclobber(journal)?;
     let result = changes
         .iter()
         .try_for_each(|c| {
-            replace(&c.path, &c.after).with_context(|| format!("write {}", c.path.display()))
+            c.publish()
+                .with_context(|| format!("write {}", c.path.display()))
         })
         .and_then(|()| Ok(fs::remove_file(journal)?));
-    if result.is_err() {
-        recover(journal)?;
+    if result.is_err()
+        && let Err(error) = recover(journal)
+    {
+        for work in files.dirs.into_values() {
+            let _ = work.keep();
+        }
+        return Err(error);
     }
     result
 }
@@ -176,7 +366,7 @@ pub(crate) fn transaction(dry_run: bool, run: impl FnOnce() -> Result<u8>) -> Re
     }
     let journal = state.join("undo.json");
     recover(&journal)?;
-    PENDING.set(Some(BTreeMap::new()));
+    PENDING.set(Some(Pending::default()));
     let result = run();
     let files = PENDING.take().context("missing pending edits")?;
     let status = result?;
@@ -191,19 +381,35 @@ fn interrupted_publication_restores_only_published_files() {
     let manifest = dir.path().join("rig.toml");
     let lock = dir.path().join("rig.lock");
     let host = dir.path().join("build.rs");
-    fs::write(&manifest, "after").unwrap();
-    fs::write(&lock, "after").unwrap();
+    let native = dir.path().join("native");
+    fs::create_dir(&native).unwrap();
+    fs::write(native.join("lib"), [0, 255]).unwrap();
+    fs::write(&manifest, "before").unwrap();
     fs::write(&host, "before").unwrap();
-    let changes = [&manifest, &lock, &host].map(|path| Change {
-        path: path.clone(),
-        before: (path != &lock).then(|| "before".into()),
-        after: "after".into(),
+    let mut pending = Pending::default();
+    let stage = pending.dir(dir.path()).unwrap();
+    let changes = [&manifest, &lock, &native, &host].map(|path| {
+        let staged = stage.join(path.file_name().unwrap());
+        if path != &native {
+            fs::write(&staged, "after").unwrap();
+        }
+        Change {
+            path: path.clone(),
+            work: stage.parent().unwrap().into(),
+            before: fingerprint(path).unwrap(),
+            after: fingerprint(&staged).unwrap(),
+        }
     });
     fs::write(&journal, serde_json::to_string(&changes).unwrap()).unwrap();
+    for change in &changes[..3] {
+        change.publish().unwrap();
+    }
+    assert!(!native.exists());
     recover(&journal).unwrap();
     recover(&journal).unwrap();
     assert_eq!(fs::read_to_string(manifest).unwrap(), "before");
     assert!(!lock.exists());
+    assert_eq!(fs::read(native.join("lib")).unwrap(), [0, 255]);
     assert_eq!(fs::read_to_string(host).unwrap(), "before");
     assert!(!journal.exists());
 }
@@ -239,8 +445,7 @@ pub struct LockedPackage {
 
 impl Lockfile {
     pub fn load(path: &Path) -> Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let text = read(path).with_context(|| format!("read {}", path.display()))?;
         toml::from_str(&text).context("parse rig.lock")
     }
 

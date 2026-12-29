@@ -144,6 +144,112 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
 }
 
 #[test]
+fn failed_remove_and_replacement_preserve_the_installed_native_dependency() {
+    if !have("cc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cargo = "[package]\nname='host'\nversion='0.1.0'\n";
+    std::fs::write(root.join("Cargo.toml"), cargo).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    write_flat_c_lib(&root.join("vendor/flatlib"));
+    rig().current_dir(root).arg("init").assert().success();
+    let add = ["add", "--c", "path:vendor/flatlib"];
+    rig().current_dir(root).args(add).assert().success();
+    let files = [
+        "rig.toml",
+        "rig.lock",
+        "build.rs",
+        "src/rig_bindings/mod.rs",
+        "src/rig_bindings/flatlib.rs",
+        ".rig/expose-stamp",
+        "target/rig/flatlib/flatlib.h",
+        &format!(
+            "target/rig/flatlib/{}flatlib_native{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ),
+    ];
+    let installed = files.map(|path| std::fs::read(root.join(path)).unwrap());
+    let check = || {
+        for (path, bytes) in files.iter().zip(&installed) {
+            assert!(
+                std::fs::read(root.join(path)).is_ok_and(|b| b == *bytes),
+                "changed {path}"
+            );
+        }
+    };
+    let build = root.join("build.rs");
+    let original = build.metadata().unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&build, readonly).unwrap();
+    rig()
+        .current_dir(root)
+        .args(["rm", "flatlib"])
+        .assert()
+        .failure();
+    std::fs::set_permissions(build, original).unwrap();
+    check();
+
+    std::fs::write(root.join("Cargo.toml"), format!("{cargo}build = false\n")).unwrap();
+    std::fs::write(
+        root.join("vendor/flatlib/flatlib.c"),
+        "int replacement(void) {return 9;}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("vendor/flatlib/flatlib.h"),
+        "int replacement(void);\n",
+    )
+    .unwrap();
+    rig()
+        .current_dir(root)
+        .args(add)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("build = false"));
+    check();
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_does_not_overwrite_an_edit_during_a_native_build() {
+    if !have("make") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cargo = "[package]\nname='host'\nversion='0.1.0'\n";
+    std::fs::write(root.join("Cargo.toml"), cargo).unwrap();
+    write_rig_toml(
+        root,
+        "rust",
+        "[dependencies.crate_a]\necosystem='cargo'\nversion='1'\nexpose=false\n[dependencies.flatlib]\necosystem='c'\npath='vendor/flatlib'\nexpose=true\n",
+    );
+    write_flat_c_lib(&root.join("vendor/flatlib"));
+    std::fs::write(
+        root.join("vendor/flatlib/Makefile"),
+        "all:\n\t@echo '# external edit' >> ../../Cargo.toml\n\t@touch \"$(OUT)\"\n",
+    )
+    .unwrap();
+    rig()
+        .current_dir(root)
+        .arg("sync")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cargo.toml"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+        format!("{cargo}# external edit\n")
+    );
+    assert!(!root.join("src/rig_bindings/flatlib.rs").exists());
+    assert!(!root.join("build.rs").exists());
+}
+
+#[test]
 fn hosts_reject_path_deps_they_cannot_link_instead_of_writing_stubs() {
     for (marker, marker_body, host, out) in [
         ("Makefile", "all:\n", "c", "src/rig_bindings/dlib.h"),

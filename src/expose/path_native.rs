@@ -58,7 +58,8 @@ pub fn build_path_git_lib(
 
     let safe = name.replace('-', "_");
     let lib_name = format!("{safe}_native");
-    let dylib = shared_lib_path(&native_dir, &lib_name);
+    let staged = crate::manifest::lock::stage_dir(&native_dir)?;
+    let dylib = shared_lib_path(&staged, &lib_name);
 
     match eco {
         "zig" => build_zig_shared(&source_root, name, &lib_name, &dylib)?,
@@ -81,15 +82,15 @@ pub fn build_path_git_lib(
     let headers = collect_headers(&source_root);
     for h in &headers {
         if let Some(fname) = h.file_name() {
-            let _ = std::fs::copy(h, native_dir.join(fname));
+            std::fs::copy(h, staged.join(fname))?;
         }
     }
 
     Ok(PathNativeBuild {
+        lib_path: shared_lib_path(&native_dir, &lib_name),
         lib_name,
         native_dir,
         native_rel,
-        lib_path: dylib,
         headers,
         source_root,
     })
@@ -314,7 +315,8 @@ fn build_cc_family(
     cmd.arg("-fPIC").arg("-O2");
     #[cfg(target_os = "macos")]
     {
-        cmd.arg("-dynamiclib");
+        cmd.arg("-dynamiclib")
+            .arg(format!("-Wl,-install_name,@rpath/lib{lib_name}.dylib"));
     }
     #[cfg(not(target_os = "macos"))]
     {
