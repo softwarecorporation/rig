@@ -209,6 +209,9 @@ pub(super) fn set_versioned_library(dir: &Path, name: &str, target: Option<&Path
     let next = target
         .and_then(|path| path.file_name()?.to_str())
         .filter(|file| versioned_basename(file));
+    if let (Some(path), None) = (target, next) {
+        bail!("invalid versioned library target {}", path.display());
+    }
     let mut changed = false;
     for (file, library) in &mut owned {
         if Some(file.as_str()) == next || !library.owners.remove(name) {
@@ -1104,10 +1107,20 @@ mod tests {
         set_versioned_library(root, "one", Some(&file)).unwrap();
         fs::write(&file, "second build").unwrap();
         set_versioned_library(root, "two", Some(&file)).unwrap();
+        let record = root.join(".rig-versioned.json");
+        let owners = fs::read(&record).unwrap();
+        let invalid = root.join(format!("libcommon{}.release", std::env::consts::DLL_SUFFIX));
+        fs::write(&invalid, "invalid build").unwrap();
+        assert!(set_versioned_library(root, "two", Some(&invalid)).is_err());
+        assert_eq!(fs::read(&record).unwrap(), owners);
+        assert_eq!(fs::read_to_string(&invalid).unwrap(), "invalid build");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second build");
         set_versioned_library(root, "two", None).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "second build");
         set_versioned_library(root, "one", None).unwrap();
         assert!(!file.exists());
+        assert!(!record.exists());
+        assert_eq!(fs::read_to_string(&invalid).unwrap(), "invalid build");
 
         fs::write(&file, "installed").unwrap();
         set_versioned_library(root, "one", Some(&file)).unwrap();

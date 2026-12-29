@@ -900,7 +900,8 @@ impl SynScan {
                     self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs);
                 }
                 syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
-                    self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs);
+                    let public = is_public(&s.vis) && s.fields.iter().all(|f| is_public(&f.vis));
+                    self.bind_other_value(module, &s.ident, public, &s.attrs);
                 }
                 syn::Item::Struct(s) => self.bind_type(module, &s.ident),
                 syn::Item::Type(t) => self.bind_type(module, &t.ident),
@@ -963,6 +964,10 @@ impl SynScan {
                         continue;
                     }
                     self.bind_type(module, &m.ident);
+                    if m.attrs.iter().any(|a| cfg_attr_has(&a.meta, "path")) {
+                        self.report.skipped_unfriendly += 1;
+                        continue;
+                    }
                     let name = m.ident.unraw().to_string();
                     let child = child_path(module, m.ident.to_string());
                     let child_public = public_chain && is_public(&m.vis);
@@ -1111,10 +1116,10 @@ impl SynScan {
     fn type_only(&self, source: &[String]) -> bool {
         // A type and a value may share a path. Follow both named and glob
         // re-exports backwards before concluding that no value travels with it.
-        let mut todo = vec![source.to_vec()];
+        let mut todo = vec![(source.to_vec(), Vec::new())];
         let mut seen = BTreeSet::new();
         let mut has_type = false;
-        while let Some(path) = todo.pop() {
+        while let Some((path, prefixes)) = todo.pop() {
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -1130,10 +1135,36 @@ impl SynScan {
                 return false;
             }
             has_type |= self.types.contains(&child_path(module, leaf));
-            for edge in self.uses.iter().filter(|edge| edge.module == module) {
+            for (index, edge) in self.uses.iter().enumerate() {
+                let Some((segment, suffix)) = path
+                    .strip_prefix(edge.module.as_slice())
+                    .and_then(|rest| rest.split_first())
+                else {
+                    continue;
+                };
                 match &edge.alias {
-                    Some(alias) if plain_ident(alias) == leaf => todo.push(edge.source.clone()),
-                    None => todo.push(child_path(&edge.source, leaf)),
+                    Some(alias) if plain_ident(alias) == plain_ident(segment) => {
+                        if suffix.is_empty() {
+                            todo.push((edge.source.clone(), Vec::new()));
+                            continue;
+                        }
+                        // `use a::b as a` can grow a path forever without repeating
+                        // it in `seen`. Reuse a prefix only after consuming a suffix.
+                        if prefixes
+                            .iter()
+                            .any(|&(i, len)| i == index && len <= suffix.len())
+                        {
+                            continue;
+                        }
+                        let mut next = edge.source.clone();
+                        next.extend_from_slice(suffix);
+                        let mut chain = prefixes.clone();
+                        chain.push((index, suffix.len()));
+                        todo.push((next, chain));
+                    }
+                    None if suffix.is_empty() => {
+                        todo.push((child_path(&edge.source, leaf), Vec::new()));
+                    }
                     _ => {}
                 }
             }
@@ -1211,22 +1242,26 @@ fn is_public(vis: &syn::Visibility) -> bool {
 }
 
 fn has_cfg(attrs: &[syn::Attribute]) -> bool {
-    fn conditional(meta: &syn::Meta) -> bool {
-        if meta.path().is_ident("cfg") {
-            return true;
-        }
-        let syn::Meta::List(list) = meta else {
-            return false;
-        };
-        // Only the attributes following the predicate can remove the item.
-        list.path.is_ident("cfg_attr")
-            && list
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )
-                .map_or(true, |args| args.iter().skip(1).any(conditional))
-    }
-    attrs.iter().any(|a| conditional(&a.meta))
+    attrs
+        .iter()
+        .any(|a| a.path().is_ident("cfg") || cfg_attr_has(&a.meta, "cfg"))
+}
+
+fn cfg_attr_has(meta: &syn::Meta, name: &str) -> bool {
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    // Only the attributes following the predicate can remove the item.
+    list.path.is_ident("cfg_attr")
+        && list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map_or(true, |args| {
+                args.iter()
+                    .skip(1)
+                    .any(|arg| arg.path().is_ident(name) || cfg_attr_has(arg, name))
+            })
 }
 
 fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
@@ -2172,6 +2207,38 @@ pub use a::f as chosen;
     }
 
     #[test]
+    fn scanner_only_counts_public_constructors_in_competing_globs() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls {
+    pub fn f(x: u32) -> u32 { x }
+    pub fn mixed() {} pub fn open() {} pub fn unit() {}
+}
+mod types {
+    pub struct f(u8);
+    pub struct mixed(pub u8, pub(crate) u8);
+    pub struct open(pub u8, pub u8);
+    pub struct unit;
+}
+pub use calls::*;
+pub use types::*;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_f".into(), "probe::f".into()),
+                ("probe_mixed".into(), "probe::mixed".into()),
+            ]
+        );
+        assert_eq!(report.skipped_private, 2);
+    }
+
+    #[test]
     fn scanner_counts_non_function_values_in_competing_globs() {
         let report = scan_lib(
             "probe",
@@ -2284,6 +2351,68 @@ mod calls {
     }
 
     #[test]
+    fn scanner_follows_module_aliases_before_classifying_type_only_imports() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls { pub fn f(x: u32) -> u32 { x } pub fn keep() {} }
+mod types { pub type f = u8; }
+mod values {
+    pub const f: u8 = 0;
+    pub mod nested { pub type keep = u32; }
+}
+mod api {
+    use crate::values as renamed;
+    pub use renamed::*;
+    pub use renamed::nested::keep;
+    pub use crate::types::*;
+}
+pub use calls::*;
+pub use api::{f, keep};
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [("probe_keep".into(), "probe::keep".into())]
+        );
+    }
+
+    #[test]
+    fn scanner_bounds_growing_alias_cycles_but_allows_repeated_module_segments() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls { pub fn keep() {} pub fn repeated() {} }
+mod api {
+    mod items { pub type keep = u8; pub const TAG: u8 = 0; }
+    use self::items::TAG as items;
+    pub use self::items::*;
+}
+pub mod recursive {
+    pub use crate::recursive as again;
+    pub type repeated = u8;
+}
+pub use calls::*;
+pub use api::keep;
+pub use recursive::again::again::repeated;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_keep".into(), "probe::keep".into()),
+                ("probe_repeated".into(), "probe::repeated".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn scanner_resolves_relative_globs_and_explicit_paths_in_one_group() {
         let report = scan_lib(
             "probe",
@@ -2314,6 +2443,39 @@ pub use outer::imp::{f as local, sibling, parent, root};
         assert_eq!(ret("probe::sibling"), Some(&FfiType::U8));
         assert_eq!(ret("probe::parent"), Some(&FfiType::U16));
         assert_eq!(ret("probe::root"), Some(&FfiType::U32));
+    }
+
+    #[test]
+    fn scanner_counts_conditional_module_paths_without_guessing_a_file() {
+        let report = scan_lib(
+            "probe",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"
+#[cfg_attr(unix, path = "alt.rs")] pub mod switched;
+#[cfg_attr(unix, allow(dead_code), cfg_attr(test, path = "alt.rs"))] pub mod missing;
+#[path = "alt.rs"] pub mod direct;
+#[cfg_attr(path, allow(dead_code))] pub mod regular;
+"#,
+                ),
+                ("src/switched.rs", "pub fn wrong() {}"),
+                ("src/alt.rs", "pub fn right() {}"),
+                ("src/regular.rs", "pub fn ordinary() {}"),
+            ],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_direct_right".into(), "probe::direct::right".into()),
+                (
+                    "probe_regular_ordinary".into(),
+                    "probe::regular::ordinary".into()
+                ),
+            ]
+        );
+        assert_eq!(report.skipped_unfriendly, 2);
+        assert_eq!(report.parse_errors, 0);
     }
 
     #[test]

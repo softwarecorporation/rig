@@ -676,8 +676,14 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
         boom.join("src/lib.rs"),
         r#"
         pub fn div(a: i32, b: i32) -> i32 { if b == 0 { panic!("divide by zero") } a / b }
-        extern "C" { fn boom_div(a: i32, b: i32) -> i32; }
+        extern "C" {
+            fn boom_div(a: i32, b: i32) -> i32;
+            fn boom_last_panic() -> *const std::ffi::c_char;
+        }
         pub fn nested() -> i32 { unsafe { boom_div(1, 0); } 42 }
+        pub fn diagnostic() -> *const std::ffi::c_char {
+            unsafe { boom_div(1, 0); boom_last_panic() }
+        }
         struct Bomb;
         impl Drop for Bomb {
             fn drop(&mut self) { std::panic::panic_any(Bomb); }
@@ -714,7 +720,7 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
     std::fs::write(
         &main_c,
         concat!(
-            "#include <stdio.h>\n#include \"boom_ffi.h\"\n",
+            "#include <stdio.h>\n#include <string.h>\n#include \"boom_ffi.h\"\n",
             "int main(void) {\n",
             "  int ok = boom_div(84, 2);\n",
             "  const char *after_ok = boom_last_panic();\n",
@@ -724,6 +730,8 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
             "  if (boom_explode() != 0 || !boom_last_panic()) return 1;\n",
             "  if (boom_div(10, 2) != 5 || boom_last_panic()) return 2;\n",
             "  if (boom_nested() != 42 || boom_last_panic()) return 3;\n",
+            "  const char *nested = boom_diagnostic();\n",
+            "  if (!nested || boom_last_panic() || strcmp(nested, \"divide by zero\")) return 4;\n",
             "  return 0;\n}\n"
         ),
     )

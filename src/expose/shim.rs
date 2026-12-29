@@ -629,9 +629,14 @@ fn cargo_dep_line(
 fn rig_guard_src(prefix: &str) -> String {
     format!(
         r#"
+struct RigPanicState {{
+    messages: Vec<std::ffi::CString>,
+    failed: bool,
+}}
+
 thread_local! {{
-    static RIG_LAST_PANIC: std::cell::RefCell<Option<std::ffi::CString>> =
-        const {{ std::cell::RefCell::new(None) }};
+    static RIG_LAST_PANIC: std::cell::RefCell<RigPanicState> =
+        const {{ std::cell::RefCell::new(RigPanicState {{ messages: Vec::new(), failed: false }}) }};
 }}
 
 /// Contain panics at the C ABI boundary: a panic yields `fallback` instead of
@@ -639,11 +644,17 @@ thread_local! {{
 /// `{prefix}_last_panic` while thread-local storage remains available.
 #[allow(dead_code)]
 fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
-    let _ = RIG_LAST_PANIC.try_with(|p| p.borrow_mut().take());
+    // A callback can return a nested diagnostic pointer through the outer call.
+    // Only entry to another call ends the lifetime of those strings.
+    let _ = RIG_LAST_PANIC.try_with(|p| {{
+        let mut state = p.borrow_mut();
+        state.messages.clear();
+        state.failed = false;
+    }});
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {{
         Ok(value) => {{
             // A callback may have caught a nested panic during this successful call.
-            let _ = RIG_LAST_PANIC.try_with(|p| p.borrow_mut().take());
+            let _ = RIG_LAST_PANIC.try_with(|p| p.borrow_mut().failed = false);
             value
         }}
         Err(payload) => {{
@@ -658,7 +669,11 @@ fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
                 std::mem::forget(secondary);
             }}
             let msg = std::ffi::CString::new(msg.replace('\0', " ")).unwrap_or_default();
-            let _ = RIG_LAST_PANIC.try_with(|p| *p.borrow_mut() = Some(msg));
+            let _ = RIG_LAST_PANIC.try_with(|p| {{
+                let mut state = p.borrow_mut();
+                state.messages.push(msg);
+                state.failed = true;
+            }});
             fallback
         }}
     }}
@@ -669,7 +684,10 @@ fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
 #[no_mangle]
 pub extern "C" fn {prefix}_last_panic() -> *const c_char {{
     RIG_LAST_PANIC
-        .try_with(|p| p.borrow().as_ref().map_or(std::ptr::null(), |m| m.as_ptr()))
+        .try_with(|p| {{
+            let state = p.borrow();
+            state.messages.last().filter(|_| state.failed).map_or(std::ptr::null(), |m| m.as_ptr())
+        }})
         .unwrap_or(std::ptr::null())
 }}
 "#
