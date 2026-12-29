@@ -658,7 +658,7 @@ fn push_param(out: &mut Vec<Param>, name: &str, ty_raw: &str) -> Option<()> {
 /// Follows the module tree from the library entry point (`[lib] path`, else
 /// `src/lib.rs`, else `lib.rs`) so callee paths are real (`crate::a::b::f`).
 /// Exports only free `pub fn`s reachable from outside the crate: through a
-/// chain of `pub mod`s, or via a `pub use` at the crate root. Items under
+/// chain of `pub mod`s, or via a `pub use` of a function or module. Items under
 /// `#[cfg(..)]` can reserve names but never supply wrappers. Skips `impl`/trait
 /// methods, `extern` import blocks, and macro bodies as callable exports.
 pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
@@ -674,7 +674,8 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         other_values: Vec::new(),
         uses: Vec::new(),
         bindings: BTreeMap::new(),
-        types: BTreeSet::new(),
+        types: BTreeMap::new(),
+        public_types: Vec::new(),
         active: BTreeSet::new(),
     };
     let Some(lib) = lib else {
@@ -685,27 +686,35 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
 
     // Two distinct values reaching the same glob name make that Rust path
     // ambiguous. A suffixed C symbol cannot fix an ambiguous Rust callee.
-    let mut claims = BTreeMap::<String, usize>::new();
+    let modules = scan.public_modules();
+    let mut claims = BTreeMap::new();
     let functions = std::mem::take(&mut scan.fns);
     for path in scan
         .other_values
         .iter()
         .chain(functions.iter().map(|f| &f.path))
     {
-        for name in scan.root_aliases(path, true) {
-            *claims.entry(plain_ident(&name).to_owned()).or_default() += 1;
+        for alias in scan.aliases(path, Namespace::Value, true) {
+            *claims.entry(path_key(&alias)).or_insert(0) += 1;
         }
     }
     let mut candidates = Vec::new();
     for found in functions {
         let mut path = found.path;
-        if !found.public_chain {
+        let mut callable = found.public_chain;
+        if !callable {
             if let Some(alias) = scan
-                .root_aliases(&path, false)
+                .aliases(&path, Namespace::Value, false)
                 .into_iter()
-                .find(|name| claims[plain_ident(name)] == 1)
+                .filter(|alias| claims[&path_key(alias)] == 1)
+                .filter_map(|alias| {
+                    let (leaf, module) = alias.split_last()?;
+                    Some(child_path(modules.get(module)?, leaf))
+                })
+                .min_by_key(Vec::len)
             {
-                path = vec![alias];
+                path = alias;
+                callable = true;
             } else if found.item.sig.abi.is_none()
                 || exported_symbol(&found.item.attrs, &found.item.sig.ident.to_string()).is_none()
             {
@@ -725,9 +734,7 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
             &export_stem,
             callee,
             &mut scan.report,
-        ) && (found.public_chain
-            || path.len() == 1
-            || export.kind == ExportKind::UpstreamExternC)
+        ) && (callable || export.kind == ExportKind::UpstreamExternC)
         {
             candidates.push((path.len(), export));
         }
@@ -772,6 +779,10 @@ fn child_path(module: &[String], leaf: impl Into<String>) -> Vec<String> {
     path
 }
 
+fn path_key(path: &[String]) -> Vec<String> {
+    path.iter().map(|s| plain_ident(s).to_owned()).collect()
+}
+
 fn same_path(left: &[String], right: &[String]) -> bool {
     left.len() == right.len()
         && left
@@ -784,6 +795,12 @@ struct FoundFn {
     path: Vec<String>,
     public_chain: bool,
     item: syn::ItemFn,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Namespace {
+    Type,
+    Value,
 }
 
 enum BareImports {
@@ -822,7 +839,9 @@ struct SynScan {
     // A possible binding blocks a callable glob, but only a definite one
     // rules out competitors from the glob in every configuration.
     bindings: BTreeMap<Vec<String>, BTreeMap<String, bool>>,
-    types: BTreeSet<Vec<String>>,
+    types: BTreeMap<Vec<String>, bool>,
+    // Public types compete for a name, but only modules expose descendants.
+    public_types: Vec<(Vec<String>, bool)>,
     active: BTreeSet<PathBuf>,
 }
 
@@ -831,32 +850,39 @@ struct Reexport {
     module: Vec<String>,
     public: bool,
     conditional: bool,
+    type_only: bool,
     // A glob preserves the leaf name of each direct child.
     alias: Option<String>,
 }
 
 impl SynScan {
-    fn walk_file(&mut self, path: &Path, module: &[String], scope: Scope, dir: &Path) {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
-        };
+    fn walk_file(
+        &mut self,
+        path: &Path,
+        module: &[String],
+        scope: Scope,
+        dir: &Path,
+    ) -> Option<Scope> {
+        let text = std::fs::read_to_string(path).ok()?;
         let key = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         if !self.active.insert(key.clone()) {
             self.report.parse_errors += 1;
-            return;
+            return None;
         }
-        match syn::parse_file(&text) {
-            Ok(f) if !cfg_disabled(&f.attrs) => self.walk_items(
-                &f.items,
-                module,
-                scope.nested(true, &f.attrs),
-                dir,
-                path.parent().unwrap_or(dir),
-            ),
-            Ok(_) => {}
-            Err(_) => self.report.parse_errors += 1,
-        }
+        let result = match syn::parse_file(&text) {
+            Ok(f) if !cfg_disabled(&f.attrs) => {
+                let scope = scope.nested(true, &f.attrs);
+                self.walk_items(&f.items, module, scope, dir, path.parent().unwrap_or(dir));
+                Some(scope)
+            }
+            Ok(_) => None,
+            Err(_) => {
+                self.report.parse_errors += 1;
+                None
+            }
+        };
         self.active.remove(&key);
+        result
     }
 
     // Explicit value bindings win over globs, even if private or declared later.
@@ -893,9 +919,22 @@ impl SynScan {
         }
     }
 
-    fn bind_type(&mut self, module: &[String], ident: &syn::Ident) {
-        self.types
-            .insert(child_path(module, ident.unraw().to_string()));
+    fn bind_type(
+        &mut self,
+        module: &[String],
+        ident: &syn::Ident,
+        public: bool,
+        definite: bool,
+        is_module: bool,
+    ) {
+        *self
+            .types
+            .entry(child_path(module, ident.unraw().to_string()))
+            .or_default() |= definite;
+        if public {
+            self.public_types
+                .push((child_path(module, ident.to_string()), is_module && definite));
+        }
     }
 
     fn record_symbol(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
@@ -918,6 +957,21 @@ impl SynScan {
     ) {
         let definite = |attrs: &[syn::Attribute]| scope != Scope::Conditional && !has_cfg(attrs);
         for item in items {
+            let ty = match item {
+                syn::Item::Struct(s) => Some((&s.ident, &s.vis, &s.attrs)),
+                syn::Item::Type(t) => Some((&t.ident, &t.vis, &t.attrs)),
+                syn::Item::Trait(t) => Some((&t.ident, &t.vis, &t.attrs)),
+                syn::Item::TraitAlias(t) => Some((&t.ident, &t.vis, &t.attrs)),
+                syn::Item::Union(u) => Some((&u.ident, &u.vis, &u.attrs)),
+                syn::Item::Enum(e) => Some((&e.ident, &e.vis, &e.attrs)),
+                _ => None,
+            };
+            if let Some((ident, vis, attrs)) = ty {
+                if cfg_disabled(attrs) {
+                    continue;
+                }
+                self.bind_type(module, ident, is_public(vis), definite(attrs), false);
+            }
             match item {
                 syn::Item::Use(u) if !cfg_disabled(&u.attrs) => {
                     self.collect_use_tree(&u.tree, module, Vec::new(), u, !definite(&u.attrs));
@@ -949,29 +1003,28 @@ impl SynScan {
                     self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs, scope);
                 }
                 syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
-                    let public = is_public(&s.vis) && s.fields.iter().all(|f| is_public(&f.vis));
+                    // A conditional private field may disappear and expose the constructor.
+                    let public = is_public(&s.vis)
+                        && s.fields
+                            .iter()
+                            .all(|f| is_public(&f.vis) || has_cfg(&f.attrs));
                     self.bind_other_value(module, &s.ident, public, &s.attrs, scope);
                 }
-                syn::Item::Struct(s) if definite(&s.attrs) => self.bind_type(module, &s.ident),
-                syn::Item::Type(t) if definite(&t.attrs) => self.bind_type(module, &t.ident),
-                syn::Item::Trait(t) if definite(&t.attrs) => self.bind_type(module, &t.ident),
-                syn::Item::TraitAlias(t) if definite(&t.attrs) => self.bind_type(module, &t.ident),
-                syn::Item::Union(u) if definite(&u.attrs) => self.bind_type(module, &u.ident),
-                syn::Item::Enum(e) if !cfg_disabled(&e.attrs) => {
-                    if definite(&e.attrs) {
-                        self.bind_type(module, &e.ident);
-                    }
+                syn::Item::Enum(e) => {
                     let variants = child_path(module, e.ident.to_string());
                     let public = is_public(&e.vis);
                     for variant in &e.variants {
                         if cfg_disabled(&variant.attrs) {
                             continue;
                         }
-                        if matches!(variant.fields, syn::Fields::Named(_)) {
-                            if definite(&e.attrs) && !has_cfg(&variant.attrs) {
-                                self.bind_type(&variants, &variant.ident);
-                            }
-                        } else {
+                        self.bind_type(
+                            &variants,
+                            &variant.ident,
+                            public,
+                            definite(&e.attrs) && !has_cfg(&variant.attrs),
+                            false,
+                        );
+                        if !matches!(variant.fields, syn::Fields::Named(_)) {
                             self.bind_other_value(
                                 &variants,
                                 &variant.ident,
@@ -1000,11 +1053,13 @@ impl SynScan {
                                 &s.attrs,
                                 block_scope,
                             ),
-                            syn::ForeignItem::Type(t)
-                                if block_scope != Scope::Conditional && !has_cfg(&t.attrs) =>
-                            {
-                                self.bind_type(module, &t.ident)
-                            }
+                            syn::ForeignItem::Type(t) if !cfg_disabled(&t.attrs) => self.bind_type(
+                                module,
+                                &t.ident,
+                                is_public(&t.vis),
+                                block_scope != Scope::Conditional && !has_cfg(&t.attrs),
+                                false,
+                            ),
                             _ => {}
                         }
                     }
@@ -1026,10 +1081,8 @@ impl SynScan {
                     if cfg_disabled(&m.attrs) {
                         continue;
                     }
-                    if definite(&m.attrs) {
-                        self.bind_type(module, &m.ident);
-                    }
                     if m.attrs.iter().any(|a| cfg_attr_has(&a.meta, "path")) {
+                        self.bind_type(module, &m.ident, is_public(&m.vis), false, true);
                         self.report.skipped_unfriendly += 1;
                         continue;
                     }
@@ -1037,25 +1090,35 @@ impl SynScan {
                     let child = child_path(module, m.ident.to_string());
                     let child_scope = scope.nested(is_public(&m.vis), &m.attrs);
                     let child_dir = dir.join(&name);
-                    if let Some((_, items)) = &m.content {
+                    let effective = if let Some((_, items)) = &m.content {
                         let inline = path_attr(&m.attrs).map_or(child_dir, |p| dir.join(p));
                         self.walk_items(items, &child, child_scope, &inline, &inline);
-                        continue;
-                    }
-                    if let Some(p) = path_attr(&m.attrs) {
+                        Some(child_scope)
+                    } else if let Some(p) = path_attr(&m.attrs) {
                         let file = source_dir.join(p);
                         self.walk_file(
                             &file,
                             &child,
                             child_scope,
                             file.parent().unwrap_or(source_dir),
-                        );
+                        )
                     } else if let Some(file) =
                         [dir.join(format!("{name}.rs")), child_dir.join("mod.rs")]
                             .into_iter()
                             .find(|p| p.is_file())
                     {
-                        self.walk_file(&file, &child, child_scope, &child_dir);
+                        self.walk_file(&file, &child, child_scope, &child_dir)
+                    } else {
+                        None
+                    };
+                    if let Some(effective) = effective {
+                        self.bind_type(
+                            module,
+                            &m.ident,
+                            is_public(&m.vis),
+                            effective != Scope::Conditional,
+                            true,
+                        );
                     }
                 }
                 _ => {}
@@ -1071,7 +1134,7 @@ impl SynScan {
         item: &syn::ItemUse,
         conditional: bool,
     ) {
-        let alias = match tree {
+        let (alias, type_only) = match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
                 self.collect_use_tree(&p.tree, module, prefix, item, conditional);
@@ -1085,34 +1148,37 @@ impl SynScan {
             }
             // A `self` leaf in a group imports only the type namespace.
             syn::UseTree::Name(n) if n.ident == "self" => {
-                if !conditional && let Some(name) = prefix.last() {
-                    self.types.insert(child_path(module, plain_ident(name)));
-                }
-                return;
+                let Some(name) = prefix.last() else { return };
+                (Some(name.clone()), true)
             }
             syn::UseTree::Name(n) => {
                 prefix.push(n.ident.to_string());
-                Some(&n.ident)
+                (Some(n.ident.to_string()), false)
             }
             syn::UseTree::Rename(r) => {
                 if r.rename == "_" {
                     return;
                 }
-                if r.ident == "self" || r.ident == "super" || r.ident == "crate" {
-                    if !conditional {
-                        self.bind_type(module, &r.rename);
-                    }
-                    return;
+                if r.ident != "self" || prefix.is_empty() {
+                    prefix.push(r.ident.to_string());
                 }
-                prefix.push(r.ident.to_string());
-                Some(&r.rename)
+                (
+                    Some(r.rename.to_string()),
+                    r.ident == "self" || r.ident == "super" || r.ident == "crate",
+                )
             }
-            syn::UseTree::Glob(_) => None,
+            syn::UseTree::Glob(_) => (None, false),
         };
+        if type_only && let Some(name) = &alias {
+            *self
+                .types
+                .entry(child_path(module, plain_ident(name)))
+                .or_default() |= !conditional;
+        }
         // Since 2018, a leading `::` names an external crate.
         if item.leading_colon.is_some() && !matches!(self.bare_imports, BareImports::CrateRoot) {
-            if let Some(ident) = alias {
-                self.bind(module, ident.unraw().to_string(), !conditional);
+            if !type_only && let Some(name) = alias {
+                self.bind(module, plain_ident(&name).to_owned(), !conditional);
             }
             return;
         }
@@ -1130,8 +1196,8 @@ impl SynScan {
                 BareImports::CrateRoot => Vec::new(),
                 BareImports::CurrentModule => module.to_vec(),
                 BareImports::Unknown => {
-                    if let Some(ident) = alias {
-                        self.bind(module, ident.unraw().to_string(), !conditional);
+                    if !type_only && let Some(name) = alias {
+                        self.bind(module, plain_ident(&name).to_owned(), !conditional);
                     }
                     return;
                 }
@@ -1153,7 +1219,8 @@ impl SynScan {
             module: module.to_vec(),
             public,
             conditional,
-            alias: alias.map(ToString::to_string),
+            type_only,
+            alias,
         });
     }
 
@@ -1161,18 +1228,21 @@ impl SynScan {
         // A named module import shadows glob prefixes, but a function of the
         // same name does not. Follow chains of named aliases in either order.
         loop {
-            let before = self.types.len();
+            let mut changed = false;
             for edge in &self.uses {
-                if !edge.conditional
-                    && let Some(alias) = &edge.alias
+                if let Some(alias) = &edge.alias
                     && let Some((leaf, module)) = edge.source.split_last()
-                    && self.types.contains(&child_path(module, plain_ident(leaf)))
+                    && let Some(&definite) = self.types.get(&child_path(module, plain_ident(leaf)))
                 {
-                    self.types
-                        .insert(child_path(&edge.module, plain_ident(alias)));
+                    let target = child_path(&edge.module, plain_ident(alias));
+                    let definite = definite && !edge.conditional;
+                    if self.types.get(&target).is_none_or(|old| definite && !old) {
+                        self.types.insert(target, definite);
+                        changed = true;
+                    }
                 }
             }
-            if self.types.len() == before {
+            if !changed {
                 break;
             }
         }
@@ -1188,6 +1258,7 @@ impl SynScan {
         let mut explicit = Vec::new();
         for edge in &self.uses {
             if let Some(alias) = &edge.alias
+                && !edge.type_only
                 && glob_targets.contains(&edge.module)
                 && !self.type_only(&edge.source)
             {
@@ -1225,7 +1296,7 @@ impl SynScan {
             {
                 return false;
             }
-            has_type |= self.types.contains(&child_path(module, leaf));
+            has_type |= self.types.get(&child_path(module, leaf)) == Some(&true);
             for (index, edge) in self.uses.iter().enumerate() {
                 let Some((segment, suffix)) = path
                     .strip_prefix(edge.module.as_slice())
@@ -1233,6 +1304,9 @@ impl SynScan {
                 else {
                     continue;
                 };
+                if edge.type_only && suffix.is_empty() {
+                    continue;
+                }
                 let mut next = match &edge.alias {
                     Some(alias) if plain_ident(alias) == plain_ident(segment) => {
                         edge.source.clone()
@@ -1243,7 +1317,8 @@ impl SynScan {
                     None if !suffix.is_empty()
                         && self
                             .types
-                            .contains(&child_path(&edge.module, plain_ident(segment))) =>
+                            .get(&child_path(&edge.module, plain_ident(segment)))
+                            == Some(&true) =>
                     {
                         continue;
                     }
@@ -1270,45 +1345,85 @@ impl SynScan {
         has_type
     }
 
-    /// Root-level names under which `module::leaf` is re-exported, if any.
-    fn root_aliases(&self, path: &[String], include_conditional: bool) -> Vec<String> {
+    // Resolve each public module once, from the crate root outwards. This
+    // keeps recursive re-exports finite and prefers the shortest usable path.
+    fn public_modules(&self) -> BTreeMap<Vec<String>, Vec<String>> {
+        let mut claims = BTreeMap::new();
+        let mut children = BTreeMap::new();
+        for (source, is_module) in &self.public_types {
+            for alias in self.aliases(source, Namespace::Type, true) {
+                *claims.entry(path_key(&alias)).or_insert(0) += 1;
+            }
+            if *is_module {
+                for alias in self.aliases(source, Namespace::Type, false) {
+                    let parent = alias[..alias.len() - 1].to_vec();
+                    children
+                        .entry(parent)
+                        .or_insert_with(Vec::new)
+                        .push((alias, source));
+                }
+            }
+        }
+        let mut paths = BTreeMap::from([(Vec::new(), Vec::new())]);
+        let mut queue = std::collections::VecDeque::from([Vec::new()]);
+        while let Some(parent) = queue.pop_front() {
+            for (alias, source) in children.remove(&parent).into_iter().flatten() {
+                if paths.contains_key(source) || claims[&path_key(&alias)] != 1 {
+                    continue;
+                }
+                let path = child_path(&paths[&parent], &alias[alias.len() - 1]);
+                paths.insert(source.clone(), path);
+                queue.push_back(source.clone());
+            }
+        }
+        paths
+    }
+
+    /// Local and re-exported bindings of one declaration, before prefix resolution.
+    fn aliases(
+        &self,
+        path: &[String],
+        namespace: Namespace,
+        include_conditional: bool,
+    ) -> Vec<Vec<String>> {
         let mut aliases = Vec::new();
         let mut todo = vec![path.to_vec()];
         let mut seen = BTreeSet::new();
         while let Some(path) = todo.pop() {
+            if !seen.insert(path_key(&path)) {
+                continue;
+            }
             let Some((leaf, module)) = path.split_last() else {
                 continue;
             };
             for edge in &self.uses {
-                if edge.conditional && !include_conditional {
+                if (edge.conditional && !include_conditional)
+                    || (edge.type_only && namespace == Namespace::Value)
+                {
                     continue;
                 }
                 let name = match &edge.alias {
                     Some(alias) if same_path(&edge.source, &path) => alias,
                     None if same_path(&edge.source, module) => {
-                        if self
-                            .bindings
-                            .get(&edge.module)
-                            .and_then(|names| names.get(plain_ident(leaf)))
-                            .is_some_and(|definite| *definite || !include_conditional)
-                        {
+                        let binding = match namespace {
+                            Namespace::Type => {
+                                self.types.get(&child_path(&edge.module, plain_ident(leaf)))
+                            }
+                            Namespace::Value => self
+                                .bindings
+                                .get(&edge.module)
+                                .and_then(|names| names.get(plain_ident(leaf))),
+                        };
+                        if binding.is_some_and(|definite| *definite || !include_conditional) {
                             continue;
                         }
                         leaf
                     }
                     _ => continue,
                 };
-                if edge.module.is_empty() {
-                    if seen.insert(vec![plain_ident(name).to_owned()]) {
-                        aliases.push(name.clone());
-                    }
-                    continue;
-                }
-                let next = child_path(&edge.module, name.as_str());
-                if seen.insert(next.clone()) {
-                    todo.push(next);
-                }
+                todo.push(child_path(&edge.module, name));
             }
+            aliases.push(path);
         }
         aliases
     }
@@ -1505,7 +1620,12 @@ fn classify_item_fn(
         report.skipped_generics += 1;
         return None;
     }
-    if sig.generics.where_clause.is_some() || sig.variadic.is_some() {
+    if sig.generics.where_clause.is_some()
+        || sig.variadic.is_some()
+        || f.attrs
+            .iter()
+            .any(|a| a.path().is_ident("target_feature") || cfg_attr_has(&a.meta, "target_feature"))
+    {
         report.skipped_unfriendly += 1;
         return None;
     }
@@ -2038,6 +2158,26 @@ pub fn fixed(#[cfg_attr(test, allow(unused_variables))] x: u32) {}
     }
 
     #[test]
+    fn scanner_does_not_generate_calls_requiring_cpu_features() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+#[target_feature(enable = "avx2")] pub fn fast(x: u32) -> u32 { x }
+#[cfg_attr(unix, target_feature(enable = "avx2"))] pub fn maybe() {}
+pub fn portable() {}
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [("probe_portable".into(), "probe::portable".into())]
+        );
+        assert_eq!(report.skipped_unfriendly, 2);
+    }
+
+    #[test]
     fn scanner_ignores_test_modules_macros_comments_and_foreign_blocks() {
         let report = scan_lib(
             "tricky",
@@ -2430,12 +2570,16 @@ pub use a::f as chosen;
 mod calls {
     pub fn f(x: u32) -> u32 { x }
     pub fn mixed() {} pub fn open() {} pub fn unit() {}
+    pub fn removed() {} pub fn possible() {} pub fn closed() {}
 }
 mod types {
     pub struct f(u8);
     pub struct mixed(pub u8, pub(crate) u8);
     pub struct open(pub u8, pub u8);
     pub struct unit;
+    pub struct removed(#[cfg(any())] u8);
+    pub struct possible(#[cfg(feature = "extra")] u8);
+    pub struct closed(#[cfg(feature = "extra")] u8, u8);
 }
 pub use calls::*;
 pub use types::*;
@@ -2447,9 +2591,10 @@ pub use types::*;
             [
                 ("probe_f".into(), "probe::f".into()),
                 ("probe_mixed".into(), "probe::mixed".into()),
+                ("probe_closed".into(), "probe::closed".into()),
             ]
         );
-        assert_eq!(report.skipped_private, 2);
+        assert_eq!(report.skipped_private, 4);
     }
 
     #[test]
@@ -2625,6 +2770,88 @@ mod calls {
                 ("probe_module_only".into(), "probe::module_only".into()),
             ]
         );
+    }
+
+    #[test]
+    fn scanner_preserves_public_descendants_of_reexported_modules() {
+        for (import, exposed) in [
+            ("pub use inner::api;", "api"),
+            ("pub use inner::api as renamed;", "renamed"),
+            ("pub use inner::api::{self as renamed};", "renamed"),
+            ("pub use inner::*;", "api"),
+        ] {
+            let src = format!(
+                r#"
+mod inner {{
+    pub mod api {{
+        pub mod sub {{ pub fn f(x: u32) -> u32 {{ x }} }}
+        mod private {{ pub fn hidden() {{}} }}
+        pub use crate::inner::api as again;
+    }}
+}}
+{import}
+"#
+            );
+            let report = scan_lib("probe", &[("src/lib.rs", &src)]);
+            assert_eq!(
+                callees(&report),
+                [(
+                    format!("probe_{exposed}_sub_f"),
+                    format!("probe::{exposed}::sub::f")
+                )],
+                "{import}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_requires_an_unambiguous_public_module_prefix() {
+        for competitor in [
+            "mod api {}",
+            "#[cfg(unix)] mod api {}",
+            "mod other { pub mod api {} } pub use other::*;",
+            "mod other { pub type api = u8; } pub use other::*;",
+        ] {
+            let src = format!(
+                "mod inner {{ pub mod api {{ pub fn f() {{}} }} }} pub use inner::*; {competitor}"
+            );
+            let report = scan_lib("probe", &[("src/lib.rs", &src)]);
+            assert!(
+                report.exports.is_empty(),
+                "{competitor}: {:?}",
+                report.exports
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_checks_module_file_cfg_before_shadowing_a_glob() {
+        for attrs in ["#![cfg(any())]", "#![cfg(feature = \"extra\")]"] {
+            let file = format!("{attrs}\npub type f = u8;");
+            let report = scan_lib(
+                "probe",
+                &[
+                    (
+                        "src/lib.rs",
+                        r#"
+mod calls { pub fn f(x: u32) -> u32 { x } }
+mod types { pub type f = u8; }
+mod group { pub mod renamed { pub const f: u8 = 0; } }
+mod api {
+    mod renamed;
+    use crate::group::*;
+    pub use renamed::f;
+    pub use crate::types::*;
+}
+pub use calls::*;
+pub use api::f;
+"#,
+                    ),
+                    ("src/api/renamed.rs", &file),
+                ],
+            );
+            assert!(report.exports.is_empty(), "{attrs}: {:?}", report.exports);
+        }
     }
 
     #[test]
