@@ -739,14 +739,18 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         .map(|(_, e)| e.export_name.clone())
         .collect();
     let mut seen = BTreeSet::new();
+    let upstream = &scan.report.upstream_symbols;
     for (_, mut export) in candidates {
-        if !seen.insert(export.export_name.clone()) {
+        if !seen.insert(export.export_name.clone())
+            || (export.kind != ExportKind::UpstreamExternC
+                && upstream.contains(&export.export_name))
+        {
             if export.kind == ExportKind::UpstreamExternC {
                 continue;
             }
             for i in 2.. {
                 let name = format!("{}_{i}", export.export_name);
-                if reserved.insert(name.clone()) {
+                if !upstream.contains(&name) && reserved.insert(name.clone()) {
                     export.export_name = name;
                     break;
                 }
@@ -850,7 +854,9 @@ impl SynScan {
             return;
         }
         self.bind(module, ident);
-        if public && !has_cfg(attrs) {
+        // A feature can introduce a competing value even though we cannot
+        // generate a wrapper that depends on that feature being enabled.
+        if public {
             self.other_values
                 .push(child_path(module, ident.to_string()));
         }
@@ -863,7 +869,7 @@ impl SynScan {
 
     fn record_symbol(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
         if !attrs.is_empty()
-            && !has_cfg(attrs)
+            && !cfg_disabled(attrs)
             && let Some(symbol) = exported_symbol(attrs, &ident.unraw().to_string())
         {
             self.report.upstream_symbols.insert(symbol);
@@ -885,10 +891,11 @@ impl SynScan {
                 }
                 syn::Item::Fn(f) if !cfg_disabled(&f.attrs) => {
                     self.record_symbol(&f.attrs, &f.sig.ident);
-                    self.bind(module, &f.sig.ident);
                     if !is_public(&f.vis) || has_cfg(&f.attrs) {
+                        self.bind_other_value(module, &f.sig.ident, is_public(&f.vis), &f.attrs);
                         continue;
                     }
+                    self.bind(module, &f.sig.ident);
                     self.fns.push(FoundFn {
                         path: child_path(module, f.sig.ident.to_string()),
                         public_chain,
@@ -906,16 +913,21 @@ impl SynScan {
                     let public = is_public(&s.vis) && s.fields.iter().all(|f| is_public(&f.vis));
                     self.bind_other_value(module, &s.ident, public, &s.attrs);
                 }
-                syn::Item::Struct(s) => self.bind_type(module, &s.ident),
-                syn::Item::Type(t) => self.bind_type(module, &t.ident),
-                syn::Item::Trait(t) => self.bind_type(module, &t.ident),
-                syn::Item::TraitAlias(t) => self.bind_type(module, &t.ident),
-                syn::Item::Union(u) => self.bind_type(module, &u.ident),
-                syn::Item::Enum(e) => {
+                syn::Item::Struct(s) if !cfg_disabled(&s.attrs) => self.bind_type(module, &s.ident),
+                syn::Item::Type(t) if !cfg_disabled(&t.attrs) => self.bind_type(module, &t.ident),
+                syn::Item::Trait(t) if !cfg_disabled(&t.attrs) => self.bind_type(module, &t.ident),
+                syn::Item::TraitAlias(t) if !cfg_disabled(&t.attrs) => {
+                    self.bind_type(module, &t.ident)
+                }
+                syn::Item::Union(u) if !cfg_disabled(&u.attrs) => self.bind_type(module, &u.ident),
+                syn::Item::Enum(e) if !cfg_disabled(&e.attrs) => {
                     self.bind_type(module, &e.ident);
                     let variants = child_path(module, e.ident.to_string());
-                    let public = is_public(&e.vis) && !has_cfg(&e.attrs);
+                    let public = is_public(&e.vis);
                     for variant in &e.variants {
+                        if cfg_disabled(&variant.attrs) {
+                            continue;
+                        }
                         if matches!(variant.fields, syn::Fields::Named(_)) {
                             self.bind_type(&variants, &variant.ident);
                         } else {
@@ -929,28 +941,26 @@ impl SynScan {
                     }
                 }
                 syn::Item::ForeignMod(block) if !cfg_disabled(&block.attrs) => {
-                    let enabled = !has_cfg(&block.attrs);
                     for item in &block.items {
                         match item {
                             syn::ForeignItem::Fn(f) => self.bind_other_value(
                                 module,
                                 &f.sig.ident,
-                                enabled && is_public(&f.vis),
+                                is_public(&f.vis),
                                 &f.attrs,
                             ),
-                            syn::ForeignItem::Static(s) => self.bind_other_value(
-                                module,
-                                &s.ident,
-                                enabled && is_public(&s.vis),
-                                &s.attrs,
-                            ),
-                            syn::ForeignItem::Type(t) => self.bind_type(module, &t.ident),
+                            syn::ForeignItem::Static(s) => {
+                                self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs)
+                            }
+                            syn::ForeignItem::Type(t) if !cfg_disabled(&t.attrs) => {
+                                self.bind_type(module, &t.ident)
+                            }
                             _ => {}
                         }
                     }
                 }
                 syn::Item::Impl(imp) => {
-                    let enabled = !has_cfg(&imp.attrs);
+                    let enabled = !cfg_disabled(&imp.attrs);
                     for item in &imp.items {
                         if let syn::ImplItem::Fn(m) = item {
                             if enabled {
@@ -1092,6 +1102,24 @@ impl SynScan {
     }
 
     fn resolve_imports(&mut self) {
+        // A named module import shadows glob prefixes, but a function of the
+        // same name does not. Follow chains of named aliases in either order.
+        loop {
+            let before = self.types.len();
+            for edge in &self.uses {
+                if let Some(alias) = &edge.alias
+                    && let Some((leaf, module)) = edge.source.split_last()
+                    && self.types.contains(&child_path(module, plain_ident(leaf)))
+                {
+                    self.types
+                        .insert(child_path(&edge.module, plain_ident(alias)));
+                }
+            }
+            if self.types.len() == before {
+                break;
+            }
+        }
+
         // Resolve all sources against the same declarations, independent of
         // source order. An unknown (e.g. external) import may still be a value.
         let glob_targets: BTreeSet<_> = self
@@ -1259,15 +1287,29 @@ fn has_cfg(attrs: &[syn::Attribute]) -> bool {
 // Only discard a binding when it is absent for every target and feature set.
 // An unknown predicate can still enable a declaration that shadows a glob.
 fn cfg_disabled(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr
+    fn disables(meta: &syn::Meta) -> bool {
+        let syn::Meta::List(list) = meta else {
+            return false;
+        };
+        if list.path.is_ident("cfg") {
+            return list
                 .parse_args::<syn::Meta>()
                 .ok()
                 .as_ref()
                 .and_then(cfg_constant)
-                == Some(false)
-    })
+                == Some(false);
+        }
+        list.path.is_ident("cfg_attr")
+            && list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .is_ok_and(|args| {
+                    args.first().and_then(cfg_constant) == Some(true)
+                        && args.iter().skip(1).any(disables)
+                })
+    }
+    attrs.iter().any(|attr| disables(&attr.meta))
 }
 
 fn cfg_constant(meta: &syn::Meta) -> Option<bool> {
@@ -2042,6 +2084,29 @@ pub fn not_reexported(x: u64) -> u64 { x }
     }
 
     #[test]
+    fn scanner_reserves_upstream_data_and_unsupported_symbols_for_wrapper_suffixes() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+#[unsafe(no_mangle)] pub static probe_api_f: u8 = 7;
+#[unsafe(export_name = "probe_api_f_2")] fn private() {}
+#[unsafe(export_name = "probe_api_f_3")] pub extern "C" fn native() {}
+pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_api_f_3".into(), "probe::native".into()),
+                ("probe_api_f_4".into(), "probe::api::f".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn scanner_keeps_raw_callees_but_normalizes_wrapper_names_before_collisions() {
         let report = scan_lib(
             "probe",
@@ -2188,6 +2253,8 @@ pub use imp::*;
             "pub use imp::*; #[cfg(feature = \"extra\")] fn f() {}",
             "pub use imp::*; #[cfg(any(unix, windows))] fn f() {}",
             "pub use imp::*; #[cfg(not(any()))] fn f() {}",
+            "pub use imp::*; #[cfg_attr(unix, cfg(any()))] fn f() {}",
+            "pub use imp::*; #[cfg_attr(any(), cfg(any()))] fn f() {}",
         ] {
             let src = format!(
                 "mod imp {{ pub fn f(x: u32) -> u32 {{ x }} pub fn keep() {{}} }}
@@ -2211,7 +2278,9 @@ pub use imp::*;
                 r#"
 mod calls { pub fn f(x: u32) -> u32 { x } pub fn g() {} pub fn h() {} }
 #[cfg(any())] fn f() {}
+#[cfg_attr(all(), cfg(any()))] fn f() {}
 #[cfg(all(unix, any()))] const g: u32 = 0;
+#[cfg_attr(not(any()), allow(unused), cfg_attr(all(), cfg(any())))] const g: u32 = 0;
 #[cfg(not(all()))] use calls::f as h;
 pub use calls::*;
 "#,
@@ -2312,6 +2381,32 @@ pub use types::*;
             ]
         );
         assert_eq!(report.skipped_private, 2);
+    }
+
+    #[test]
+    fn scanner_skips_glob_paths_that_can_become_ambiguous_under_cfg() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls { pub fn f() {} pub fn g() {} pub fn h() {} pub fn keep() {} }
+mod competing {
+    #[cfg(feature = "extra")] pub const f: u8 = 0;
+    #[cfg(unix)] pub fn g(x: u8) {}
+    pub enum E { #[cfg(windows)] h }
+    #[cfg(any())] pub fn keep() {}
+    pub use E::*;
+}
+pub use calls::*;
+pub use competing::*;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [("probe_keep".into(), "probe::keep".into())]
+        );
     }
 
     #[test]
@@ -2447,6 +2542,38 @@ mod api {
 }
 pub use calls::*;
 pub use api::{f, keep};
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [("probe_keep".into(), "probe::keep".into())]
+        );
+    }
+
+    #[test]
+    fn scanner_prefers_named_modules_but_not_named_values_over_glob_prefixes() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls { pub fn keep() {} pub fn hidden() {} }
+mod types { pub type keep = u8; pub type hidden = u8; }
+mod group {
+    pub mod renamed { pub const keep: u8 = 0; }
+    pub mod other { pub const hidden: u8 = 0; }
+}
+mod api {
+    use crate::types as renamed;
+    use crate::calls::keep as other;
+    use crate::group::*;
+    pub use renamed::keep;
+    pub use other::hidden;
+    pub use crate::types::*;
+}
+pub use calls::*;
+pub use api::{keep, hidden};
 "#,
             )],
         );
