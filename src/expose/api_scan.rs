@@ -846,6 +846,9 @@ impl SynScan {
         public: bool,
         attrs: &[syn::Attribute],
     ) {
+        if cfg_disabled(attrs) {
+            return;
+        }
         self.bind(module, ident);
         if public && !has_cfg(attrs) {
             self.other_values
@@ -877,10 +880,10 @@ impl SynScan {
     ) {
         for item in items {
             match item {
-                syn::Item::Use(u) => {
+                syn::Item::Use(u) if !cfg_disabled(&u.attrs) => {
                     self.collect_use_tree(&u.tree, module, Vec::new(), u);
                 }
-                syn::Item::Fn(f) => {
+                syn::Item::Fn(f) if !cfg_disabled(&f.attrs) => {
                     self.record_symbol(&f.attrs, &f.sig.ident);
                     self.bind(module, &f.sig.ident);
                     if !is_public(&f.vis) || has_cfg(&f.attrs) {
@@ -925,7 +928,7 @@ impl SynScan {
                         }
                     }
                 }
-                syn::Item::ForeignMod(block) => {
+                syn::Item::ForeignMod(block) if !cfg_disabled(&block.attrs) => {
                     let enabled = !has_cfg(&block.attrs);
                     for item in &block.items {
                         match item {
@@ -1048,10 +1051,9 @@ impl SynScan {
             }
             return;
         }
+        // A private glob can supply the module prefix of a public re-export.
+        // Keep it for resolution only; resolve_imports drops non-public edges.
         let public = is_public(&item.vis) && !has_cfg(&item.attrs);
-        if alias.is_none() && !public {
-            return;
-        }
 
         // Resolve each branch of a group separately: `use {a::f, self::b::g}`
         // has two different starting points in Rust 2015.
@@ -1142,31 +1144,38 @@ impl SynScan {
                 else {
                     continue;
                 };
-                match &edge.alias {
+                let mut next = match &edge.alias {
                     Some(alias) if plain_ident(alias) == plain_ident(segment) => {
-                        if suffix.is_empty() {
-                            todo.push((edge.source.clone(), Vec::new()));
-                            continue;
-                        }
-                        // `use a::b as a` can grow a path forever without repeating
-                        // it in `seen`. Reuse a prefix only after consuming a suffix.
-                        if prefixes
-                            .iter()
-                            .any(|&(i, len)| i == index && len <= suffix.len())
-                        {
-                            continue;
-                        }
-                        let mut next = edge.source.clone();
-                        next.extend_from_slice(suffix);
-                        let mut chain = prefixes.clone();
-                        chain.push((index, suffix.len()));
-                        todo.push((next, chain));
+                        edge.source.clone()
                     }
-                    None if suffix.is_empty() => {
-                        todo.push((child_path(&edge.source, leaf), Vec::new()));
+                    Some(_) => continue,
+                    // A local module shadows a glob in the type namespace. At the
+                    // leaf, a type may still coexist with a glob-imported value.
+                    None if !suffix.is_empty()
+                        && self
+                            .types
+                            .contains(&child_path(&edge.module, plain_ident(segment))) =>
+                    {
+                        continue;
                     }
-                    _ => {}
+                    None => child_path(&edge.source, segment),
+                };
+                if suffix.is_empty() {
+                    todo.push((next, Vec::new()));
+                    continue;
                 }
+                // `use a::b as a` can grow a path forever without repeating
+                // it in `seen`. Reuse a prefix only after consuming a suffix.
+                if prefixes
+                    .iter()
+                    .any(|&(i, len)| i == index && len <= suffix.len())
+                {
+                    continue;
+                }
+                next.extend_from_slice(suffix);
+                let mut chain = prefixes.clone();
+                chain.push((index, suffix.len()));
+                todo.push((next, chain));
             }
         }
         has_type
@@ -1245,6 +1254,45 @@ fn has_cfg(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .any(|a| a.path().is_ident("cfg") || cfg_attr_has(&a.meta, "cfg"))
+}
+
+// Only discard a binding when it is absent for every target and feature set.
+// An unknown predicate can still enable a declaration that shadows a glob.
+fn cfg_disabled(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .ok()
+                .as_ref()
+                .and_then(cfg_constant)
+                == Some(false)
+    })
+}
+
+fn cfg_constant(meta: &syn::Meta) -> Option<bool> {
+    let syn::Meta::List(list) = meta else {
+        return None;
+    };
+    let args = list
+        .parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+        .ok()?;
+    if list.path.is_ident("not") && args.len() == 1 {
+        return cfg_constant(args.first()?).map(|value| !value);
+    }
+    let all = list.path.is_ident("all");
+    if !all && !list.path.is_ident("any") {
+        return None;
+    }
+    let mut result = Some(all);
+    for arg in &args {
+        match cfg_constant(arg) {
+            Some(value) if value != all => return Some(value),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result
 }
 
 fn cfg_attr_has(meta: &syn::Meta, name: &str) -> bool {
@@ -2137,6 +2185,9 @@ pub use imp::*;
             "use other::replacement as f; pub use imp::*;",
             "pub use imp::*; const f: u32 = 0;",
             "pub use imp::*; pub(crate) fn r#f() {}",
+            "pub use imp::*; #[cfg(feature = \"extra\")] fn f() {}",
+            "pub use imp::*; #[cfg(any(unix, windows))] fn f() {}",
+            "pub use imp::*; #[cfg(not(any()))] fn f() {}",
         ] {
             let src = format!(
                 "mod imp {{ pub fn f(x: u32) -> u32 {{ x }} pub fn keep() {{}} }}
@@ -2149,6 +2200,31 @@ pub use imp::*;
                 "{items}"
             );
         }
+    }
+
+    #[test]
+    fn scanner_ignores_disabled_bindings_when_resolving_globs() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls { pub fn f(x: u32) -> u32 { x } pub fn g() {} pub fn h() {} }
+#[cfg(any())] fn f() {}
+#[cfg(all(unix, any()))] const g: u32 = 0;
+#[cfg(not(all()))] use calls::f as h;
+pub use calls::*;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_f".into(), "probe::f".into()),
+                ("probe_g".into(), "probe::g".into()),
+                ("probe_h".into(), "probe::h".into()),
+            ]
+        );
     }
 
     #[test]
@@ -2378,6 +2454,42 @@ pub use api::{f, keep};
             callees(&report),
             [("probe_keep".into(), "probe::keep".into())]
         );
+    }
+
+    #[test]
+    fn scanner_follows_glob_imported_module_prefixes_without_hiding_local_modules() {
+        for import in [
+            "pub use crate::group::*;",
+            "use crate::group::*;",
+            "use crate::group::renamed;",
+        ] {
+            let source = format!(
+                r#"
+mod calls {{ pub fn f(x: u32) -> u32 {{ x }} pub fn keep() {{}} }}
+mod types {{ pub type f = u8; }}
+pub mod values {{ pub const f: u8 = 0; }}
+mod group {{
+    pub use crate::values as renamed;
+    pub mod local {{ pub const keep: u8 = 0; }}
+}}
+mod api {{
+    {import}
+    mod local {{ pub type keep = u8; }}
+    pub use renamed::f;
+    pub use local::keep;
+    pub use crate::types::*;
+}}
+pub use calls::*;
+pub use api::{{f, keep}};
+"#
+            );
+            let report = scan_lib("probe", &[("src/lib.rs", &source)]);
+            assert_eq!(
+                callees(&report),
+                [("probe_keep".into(), "probe::keep".into())],
+                "{import}"
+            );
+        }
     }
 
     #[test]
