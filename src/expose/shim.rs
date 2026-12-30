@@ -14,7 +14,7 @@
 //!    (inspectable via path), build that crate directly — no redundant façade.
 //! 2. Else generate a thin façade crate (unsafe only in the façade) that depends
 //!    on the package and exports the markers above.
-//! 3. Known enrichments (e.g. `rx4`) may export additional symbols.
+//! 3. Known enrichments (e.g. `sha2`) may export additional symbols.
 //!
 //! Auto-wrap: when sources are available, rig scans for simple `pub fn` /
 //! existing `extern "C"` / `extern "C-unwind"` surfaces and exports them from
@@ -139,9 +139,17 @@ pub fn ensure_shim(
     dep: &Dependency,
 ) -> Result<ShimArtifacts> {
     let out_dir = native_out_dir(ctx, name);
+    let shim = shim_dir(ctx, name);
+    // Publishing the shim replaces the directory, including any staging area inside it.
+    if crate::util::paths::is_within(&shim, &out_dir) {
+        bail!(
+            "native output {} must be outside the shim directory {}",
+            out_dir.display(),
+            shim.display()
+        );
+    }
     std::fs::create_dir_all(&out_dir)?;
     let out_dir = crate::manifest::lock::stage_dir(&out_dir)?;
-    let shim = shim_dir(ctx, name);
     crate::util::ensure_parent(&shim)?;
     let dir = crate::manifest::lock::stage(&shim)?;
     let version = resolved
@@ -209,6 +217,8 @@ edition = "2021"
 publish = false
 license = "ISC"
 description = "rig-generated C ABI façade for {name}"
+
+[workspace]
 
 [lib]
 name = "{lib_name}"
@@ -648,6 +658,9 @@ fn cargo_dep_line(
 fn rig_guard_src(prefix: &str) -> String {
     format!(
         r#"
+#[cfg(not(panic = "unwind"))]
+compile_error!("rig requires panic=unwind to contain panics in generated C ABI wrappers");
+
 struct RigPanicState {{
     messages: std::vec::Vec<std::ffi::CString>,
     failed: bool,

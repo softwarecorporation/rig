@@ -353,7 +353,7 @@ pub struct Param {
 pub enum ExportKind {
     /// Discovery markers (`_abi_version`, `_version`, `_name`).
     Marker,
-    /// Hand-written known enrichment (rx4 / sha2).
+    /// Hand-written known enrichment (e.g. sha2).
     Enrichment,
     /// Re-export of an upstream `extern "C"` symbol (same name).
     UpstreamExternC,
@@ -428,7 +428,7 @@ pub fn parse_ffi_type_adapted(raw: &str) -> Option<(FfiType, TypeAdapt)> {
         .or_else(|| strip_wrapped(t, "core::ptr::NonNull"))
         .or_else(|| strip_wrapped(t, "std::ptr::NonNull"))
     {
-        let (inner_ty, _) = parse_ffi_type_adapted(inner)?;
+        let inner_ty = parse_pointee(inner)?;
         return Some((FfiType::MutPtr(Box::new(inner_ty)), TypeAdapt::NonNull));
     }
 
@@ -505,11 +505,11 @@ pub fn parse_ffi_type_adapted(raw: &str) -> Option<(FfiType, TypeAdapt)> {
         | "*mutlibc::c_void"
         | "*mut()" => FfiType::MutVoid,
         other if other.starts_with("*const") => {
-            let (inner, _) = parse_ffi_type_adapted(&other["*const".len()..])?;
+            let inner = parse_pointee(&other["*const".len()..])?;
             FfiType::ConstPtr(Box::new(inner))
         }
         other if other.starts_with("*mut") => {
-            let (inner, _) = parse_ffi_type_adapted(&other["*mut".len()..])?;
+            let inner = parse_pointee(&other["*mut".len()..])?;
             FfiType::MutPtr(Box::new(inner))
         }
         _ => return None,
@@ -520,6 +520,12 @@ pub fn parse_ffi_type_adapted(raw: &str) -> Option<(FfiType, TypeAdapt)> {
         TypeAdapt::Identity
     };
     Some((ty, adapt))
+}
+
+// Wrappers adapt the outer argument or return value, never the pointed-to type.
+fn parse_pointee(raw: &str) -> Option<FfiType> {
+    let (ty, adapt) = parse_ffi_type_adapted(raw)?;
+    (adapt == TypeAdapt::Identity).then_some(ty)
 }
 
 fn strip_wrapped<'a>(t: &'a str, wrapper: &str) -> Option<&'a str> {
@@ -564,7 +570,7 @@ fn parse_option_inner(inner: &str) -> Option<(FfiType, TypeAdapt)> {
             | FfiType::MutVoid
             | FfiType::ConstPtr(_)
             | FfiType::MutPtr(_)),
-            _,
+            TypeAdapt::Identity,
         ) => Some((ty, TypeAdapt::OptionPtr)),
         // NonZero* already collapsed to integers; Option<NonZeroU32> ≡ u32.
         (ty, TypeAdapt::NonZero) => Some((ty, TypeAdapt::NonZero)),
@@ -2486,6 +2492,17 @@ impl SynScan {
                     self.imported_binding(index, &sources, Namespace::Type)
                 };
                 let value = self.imported_binding(index, &sources, Namespace::Value);
+                // A macro alone shadows neither a glob function nor a module.
+                // An unresolved import is not evidence of a macro-only binding.
+                if ty.is_none()
+                    && value.is_none()
+                    && !sources[index].is_empty()
+                    && sources[index]
+                        .iter()
+                        .all(|(path, &known)| known && self.macros.definite.contains(path))
+                {
+                    continue;
+                }
                 // A merely possible value does not rule out a type in other builds.
                 if ty.is_some() || value != Some(true) {
                     types.push((
@@ -2707,6 +2724,13 @@ impl SynScan {
                     || !visible_from(module, edge.restricted_to.unwrap_or(0), importer)
                 {
                     continue;
+                }
+                // A forwarded external import may share a known macro's name.
+                if paths.is_empty()
+                    && bound != Some(true)
+                    && edge.alias.as_deref().is_none_or(|a| plain_ident(a) == leaf)
+                {
+                    result = Some(false);
                 }
                 for (source, &known) in paths {
                     let (next, known) = match &edge.alias {
@@ -3679,6 +3703,34 @@ pub extern "C-unwind" fn niche_api_raw(x: u32) -> u32 { x }
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn scanner_rejects_adapted_pointees_in_parameters_and_returns() {
+        let source = r#"
+pub mod api {
+    use core::{num::NonZeroU32, ptr::NonNull};
+    pub fn take(_: *const core::num::NonZeroU32) {}
+    pub fn nested(_: *mut *const NonZeroU32) {}
+    pub fn tagged(_: Option<*mut NonZeroU32>) {}
+    pub fn indirect(_: NonNull<Option<*const u8>>) {}
+    pub fn twice(_: NonNull<NonNull<u8>>) {}
+    pub fn raw() -> *mut NonZeroU32 { core::ptr::null_mut() }
+    pub fn optional() -> Option<NonNull<NonZeroU32>> { None }
+    pub fn double() -> Option<Option<*const u8>> { None }
+    pub fn plain(x: *const u32) -> *const u32 { x }
+    pub fn valid(x: NonNull<*mut u8>) -> Option<NonNull<*mut u8>> { Some(x) }
+}
+"#;
+        let report = scan_lib("probe", &[("src/lib.rs", source)]);
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_api_plain".into(), "probe::api::plain".into()),
+                ("probe_api_valid".into(), "probe::api::valid".into()),
+            ]
+        );
+        assert_eq!(report.skipped_unfriendly, 8);
     }
 
     #[test]
@@ -5222,6 +5274,28 @@ pub use values::taken;
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn scanner_keeps_glob_functions_beside_proven_macro_only_imports() {
+        let source = r#"
+mod calls { pub fn f(x: u32) -> u32 { x } pub fn g() {} pub fn h() {} }
+mod macros {
+    macro_rules! f { () => {}; }
+    pub(crate) use f;
+    pub(crate) use f as g;
+    pub(crate) use f as h;
+    #[cfg(unix)] pub(crate) const g: u8 = 0;
+    pub(crate) use std::mem::drop as h;
+}
+pub use calls::*;
+use macros::f;
+use macros::{g, h};
+"#;
+        let report = scan_lib("probe", &[("src/lib.rs", source)]);
+        assert_eq!(callees(&report), [("probe_f".into(), "probe::f".into())]);
+        assert_eq!(report.exports[0].params[0].ty, FfiType::U32);
+        assert_eq!(report.exports[0].ret, FfiType::U32);
     }
 
     #[test]

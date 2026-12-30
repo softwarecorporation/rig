@@ -58,6 +58,41 @@ fn sync_expands_an_empty_project_and_preserves_its_attributes() {
 }
 
 #[test]
+fn sync_inserts_references_inside_the_project_not_in_xml_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("App.csproj");
+    fs::write(
+        root.join("rig.toml"),
+        "[host]\nlanguage='csharp'\n[dependencies.Lib]\necosystem='csharp'\nversion='1.0'\n",
+    )
+    .unwrap();
+    let prefix = "<!-- <Project /> -->\r\n<Project Sdk=\"Microsoft.NET.Sdk\"";
+    let suffix = "\r\n<!-- Example closing tag: </Project> -->\r\n<!-- keep me -->\r\n";
+    for end in ["></Project>", " />"] {
+        fs::write(&project, format!("{prefix}{end}{suffix}")).unwrap();
+        rig(root).arg("sync").assert().success();
+        let text = fs::read_to_string(&project).unwrap();
+        let inside = text
+            .strip_prefix(&format!("{prefix}>\r\n"))
+            .unwrap()
+            .strip_suffix(&format!("</Project>{suffix}"))
+            .unwrap();
+        assert!(
+            inside.contains("<PackageReference Include=\"Lib\""),
+            "{text}"
+        );
+        rig(root).arg("sync").assert().success();
+        assert_eq!(fs::read_to_string(&project).unwrap(), text);
+    }
+
+    let unclosed = format!("{prefix}>{suffix}");
+    fs::write(&project, &unclosed).unwrap();
+    rig(root).arg("sync").assert().failure();
+    assert_eq!(fs::read_to_string(project).unwrap(), unclosed);
+}
+
+#[test]
 fn sync_removes_only_owned_dub_entries_when_exposure_is_disabled() {
     for (file, original) in [
         ("dub.json", "{\"dependencies\":{\"keep\":\"~>1\"}}"),
@@ -76,6 +111,102 @@ fn sync_removes_only_owned_dub_entries_when_exposure_is_disabled() {
             assert_eq!(text.contains("managed"), global && local, "{text}");
             assert!(text.contains("keep"));
         }
+    }
+}
+
+const DUB_PROJECTS: [(&str, &str, &str); 2] = [
+    (
+        "dub.json",
+        ".rig/dub-json.json",
+        r#"{"dependencies":{"local":"~>1"}}"#,
+    ),
+    (
+        "dub.sdl",
+        ".rig/dub-sdl.json",
+        "name \"demo\"\r\ndependency \"local\" version=\"~>1\"\r\n",
+    ),
+];
+
+#[test]
+fn sync_prunes_deleted_dub_pins_but_releases_user_edits() {
+    for (file, record, original) in DUB_PROJECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = root.join("rig.toml");
+        let host = root.join(file);
+        let record = root.join(record);
+        let base = "[host]\nlanguage='d'\n";
+        let live = format!("{base}[dependencies.live]\necosystem='d'\nversion='2.0'\n");
+        fs::write(&host, original).unwrap();
+        fs::write(
+            &manifest,
+            format!(
+                "{live}[dependencies.gone]\necosystem='d'\nversion='1.0'\n\
+                 [dependencies.edited]\necosystem='d'\npath='vendor/edited'\n"
+            ),
+        )
+        .unwrap();
+        rig(root).arg("sync").assert().success();
+        let initial = fs::read_to_string(&host).unwrap();
+        assert!(initial.contains("\"gone\"") && initial.contains("vendor/edited"));
+        fs::write(&host, initial.replace("vendor/edited", "vendor/custom")).unwrap();
+
+        fs::write(&manifest, live).unwrap();
+        rig(root).arg("sync").assert().success();
+        let text = fs::read_to_string(&host).unwrap();
+        assert!(
+            !text.contains("\"gone\"") && text.contains("\"live\""),
+            "{text}"
+        );
+        let owned: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        assert_eq!(owned.as_object().unwrap().len(), 1);
+        assert!(owned.get("live").is_some());
+
+        fs::write(&manifest, base).unwrap();
+        rig(root).arg("sync").assert().success();
+        let text = fs::read_to_string(&host).unwrap();
+        if file == "dub.json" {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                serde_json::json!({
+                    "dependencies": {"local": "~>1", "edited": {"path": "vendor/custom"}}
+                })
+            );
+        } else {
+            assert_eq!(
+                text,
+                format!("{original}dependency \"edited\" path=\"vendor/custom\"\r\n")
+            );
+        }
+        let ownership = fs::read(&record).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ownership).unwrap(),
+            serde_json::json!({})
+        );
+        rig(root).arg("sync").assert().success();
+        assert_eq!(fs::read_to_string(host).unwrap(), text);
+        assert_eq!(fs::read(record).unwrap(), ownership);
+    }
+}
+
+#[test]
+fn dry_run_and_later_conflict_do_not_publish_dub_pruning() {
+    for (file, record, original) in DUB_PROJECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = root.join("rig.toml");
+        fs::write(root.join(file), original).unwrap();
+        let pins = "[host]\nlanguage='d'\n[dependencies.gone]\necosystem='d'\nversion='1.0'\n";
+        fs::write(&manifest, pins).unwrap();
+        rig(root).arg("sync").assert().success();
+        let state = || [file, record].map(|path| fs::read(root.join(path)).unwrap());
+        let before = state();
+
+        fs::write(manifest, pins.replace("gone", "local")).unwrap();
+        rig(root).args(["--dry-run", "sync"]).assert().success();
+        assert_eq!(state(), before);
+        rig(root).arg("sync").assert().failure();
+        assert_eq!(state(), before);
     }
 }
 
@@ -131,7 +262,7 @@ fn rust_library_sync_preserves_inner_attributes_and_explains_downstream_linkage(
     rig(root).arg("sync").assert().success();
     let patched = fs::read_to_string(&build).unwrap();
     syn::parse_file(&patched).unwrap();
-    let link = patched.find("cargo:rustc-link-arg=-Wl,-rpath,").unwrap();
+    let link = patched.find("cargo:rustc-link-arg=-rpath").unwrap();
     assert!(patched.find("#![allow(unused_variables)]").unwrap() < link);
     assert!(link < patched.find("let unused").unwrap());
     let binding = fs::read_to_string(root.join("src/rig_bindings/demo.rs")).unwrap();

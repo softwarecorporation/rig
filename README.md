@@ -142,7 +142,8 @@ scriptc's consumer classes are narrower than a C header — `f64`/`bool`/`u8`/`u
 
 ```bash
 cd examples/zig-host-multi
-rig sync
+rig init
+rig add --rust rx4 sha2
 zig build run
 ```
 
@@ -157,7 +158,7 @@ For every `rig add --rust <crate>` on a Zig (or other non-Rust) host, rig genera
 | `{crate}_name` | Null-terminated crate name |
 | `{crate}_last_panic` | Panic message from this thread's last wrapped call, or null |
 
-Known enrichments (today: `rx4`, `sha2`, `crc32fast`, `md-5`, `hex`, `base64`) may export additional methods beyond the markers (e.g. `rx4_prompt_smoke`, `sha2_hash_256`, `hex_encode`, `base64_encode`).
+Known enrichments (`sha2`, `crc32fast`, `md-5`, `hex`, `base64`) export additional functions beyond the markers (e.g. `sha2_hash_256`, `hex_encode`, `base64_encode`).
 
 For other crates, rig auto-wraps a scanned public surface when sources are available (cargo registry / path / crates.io fetch):
 

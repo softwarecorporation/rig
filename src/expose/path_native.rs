@@ -77,27 +77,7 @@ pub fn build_path_git_lib(
         _ => unreachable!(),
     }
 
-    let versioned = if dylib.is_symlink() {
-        // Keep the versioned file for its SONAME, but give the linker a regular
-        // file before macOS edits the install name or the transaction publishes it.
-        let link = dylib.read_link()?;
-        let target = staged.join(&link);
-        if link.has_root()
-            || target.parent() != Some(staged.as_path())
-            || !target.symlink_metadata()?.is_file()
-        {
-            bail!(
-                "native library symlink {} must point to a regular file in the same directory",
-                dylib.display()
-            );
-        }
-        let alias = tempfile::NamedTempFile::new_in(&staged)?;
-        std::fs::copy(&target, alias.path())?;
-        alias.persist(&dylib)?;
-        Some(target)
-    } else {
-        None
-    };
+    let versioned = normalize_library_aliases(&staged, &dylib, staged != native_dir)?;
 
     if !dylib.is_file() {
         bail!(
@@ -141,7 +121,7 @@ pub fn build_path_git_lib(
             std::fs::copy(h, staged.join(fname))?;
         }
     }
-    set_versioned_library(&native_dir, name, versioned.as_deref())?;
+    set_versioned_library(&native_dir, name, &versioned)?;
 
     Ok(PathNativeBuild {
         lib_path: shared_lib_path(&native_dir, &lib_name),
@@ -159,17 +139,20 @@ struct VersionedLibrary {
     sha256: String,
 }
 
+fn library_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn versioned_basename(file: &str) -> bool {
     // Never accept a path, an unversioned link name, or an arbitrary sibling
     // from the on-disk ownership record.
     let Some((stem, suffix)) = file.rsplit_once(std::env::consts::DLL_SUFFIX) else {
         return false;
     };
-    if stem.is_empty()
-        || !stem
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
+    if !library_stem(stem) {
         return false;
     }
     let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
@@ -181,6 +164,89 @@ fn versioned_basename(file: &str) -> bool {
         .is_some_and(|v| v.split('.').all(numeric))
 }
 
+fn versioned_filename(path: &Path) -> Option<&str> {
+    path.file_name()?.to_str().filter(|s| versioned_basename(s))
+}
+
+fn normalize_library_aliases(
+    staged: &Path,
+    dylib: &Path,
+    transaction: bool,
+) -> Result<Vec<PathBuf>> {
+    // Snapshot the links before replacing any: CMake may leave a whole chain
+    // beside a regular, renamed $OUT. Never discover aliases in a live directory.
+    let mut links = BTreeMap::new();
+    let mut add_link = |alias: &Path| -> Result<()> {
+        let file = alias
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let link = alias.read_link()?;
+        let target = staged.join(&link);
+        let linker_name = file
+            .strip_suffix(std::env::consts::DLL_SUFFIX)
+            .is_some_and(library_stem);
+        if link.has_root()
+            || target.parent() != Some(staged)
+            || !(linker_name || versioned_basename(file))
+        {
+            bail!(
+                "invalid native library symlink {} -> {}",
+                alias.display(),
+                link.display()
+            );
+        }
+        links.insert(alias.to_owned(), target);
+        Ok(())
+    };
+    if transaction {
+        for entry in std::fs::read_dir(staged)? {
+            let entry = entry?;
+            if entry.file_type()?.is_symlink() {
+                add_link(&entry.path())?;
+            }
+        }
+    } else if dylib.is_symlink() {
+        add_link(dylib)?;
+    }
+
+    let mut versioned = Vec::new();
+    for (alias, mut target) in &links {
+        let mut seen = BTreeSet::new();
+        while let Some(next) = links.get(target) {
+            if !seen.insert(target) {
+                bail!("cyclic native library symlink {}", alias.display());
+            }
+            target = next;
+        }
+        if (target != dylib && versioned_filename(target).is_none())
+            || !target.symlink_metadata().is_ok_and(|m| m.is_file())
+        {
+            bail!(
+                "native library symlink {} must point to a regular library in the same directory",
+                alias.display()
+            );
+        }
+        if target != dylib {
+            versioned.push(target.clone());
+        }
+        if alias != dylib {
+            if versioned_filename(alias).is_none() {
+                // Rig links against $OUT, not CMake's extra unversioned linker name.
+                std::fs::remove_file(alias)?;
+                continue;
+            }
+            versioned.push(alias.clone());
+        }
+        // Keep the versioned file for its SONAME, but give the linker a regular
+        // file before macOS edits the install name or the transaction publishes it.
+        let copy = tempfile::NamedTempFile::new_in(staged)?;
+        std::fs::copy(target, copy.path())?;
+        copy.persist(alias)?;
+    }
+    Ok(versioned)
+}
+
 fn library_digest(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
@@ -190,7 +256,7 @@ fn library_digest(path: &Path) -> Result<String> {
 
 // Keep ownership next to the outputs so moving an override cannot redirect a
 // deletion. Multiple link names can refer to the same versioned library.
-pub(super) fn set_versioned_library(dir: &Path, name: &str, target: Option<&Path>) -> Result<()> {
+pub(super) fn set_versioned_library(dir: &Path, name: &str, targets: &[PathBuf]) -> Result<()> {
     let record = dir.join(".rig-versioned.json");
     if record.is_symlink() {
         bail!("cannot use symlink {}", record.display());
@@ -206,33 +272,39 @@ pub(super) fn set_versioned_library(dir: &Path, name: &str, target: Option<&Path
             record.display()
         );
     }
-    let next = target
-        .and_then(|path| path.file_name()?.to_str())
-        .filter(|file| versioned_basename(file));
-    if let (Some(path), None) = (target, next) {
-        bail!("invalid versioned library target {}", path.display());
+    let mut next = BTreeMap::new();
+    for path in targets {
+        let Some(file) = versioned_filename(path) else {
+            bail!("invalid versioned library target {}", path.display());
+        };
+        next.insert(file, path);
     }
     let mut changed = false;
     for (file, library) in &mut owned {
-        if Some(file.as_str()) == next || !library.owners.remove(name) {
+        if next.contains_key(file.as_str()) || !library.owners.remove(name) {
             continue;
         }
         changed = true;
+        if !library.owners.is_empty() {
+            continue;
+        }
         let path = dir.join(file);
-        if library.owners.is_empty()
-            && path.try_exists()?
-            && path.symlink_metadata()?.is_file()
-            && library_digest(&path)? == library.sha256
-        {
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if metadata.is_file() && library_digest(&path)? == library.sha256 {
             lock::remove(&path, false)?;
         }
     }
-    if let (Some(file), Some(path)) = (next, target) {
+    if next.is_empty() && !changed {
+        return Ok(());
+    }
+    for (file, path) in next {
         let library = owned.entry(file.into()).or_default();
         library.owners.insert(name.into());
         library.sha256 = library_digest(path)?;
-    } else if !changed {
-        return Ok(());
     }
     owned.retain(|_, library| !library.owners.is_empty());
     if owned.is_empty() {
@@ -545,7 +617,7 @@ fn build_cmake_shared(source_root: &Path, name: &str, lib_name: &str, out: &Path
             build_dir.display()
         );
     }
-    if out.is_file() {
+    if out.is_symlink() || out.is_file() {
         return Ok(());
     }
     if let Some(found) =
@@ -667,9 +739,11 @@ fn walk_shared(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, max_depth: usiz
         if name == "." || name == ".." || name == ".git" {
             continue;
         }
-        if path.is_dir() {
+        // Discovery must not follow an unchecked CMake alias before normalization.
+        let kind = ent.file_type()?;
+        if kind.is_dir() {
             walk_shared(&path, out, depth + 1, max_depth)?;
-        } else if is_shared_lib_name(&name) {
+        } else if kind.is_file() && is_shared_lib_name(&name) {
             out.push(path);
         }
     }
@@ -1103,29 +1177,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let file = root.join(format!("libcommon{}.1.2", std::env::consts::DLL_SUFFIX));
+        let targets = std::slice::from_ref(&file);
         fs::write(&file, "first build").unwrap();
-        set_versioned_library(root, "one", Some(&file)).unwrap();
+        set_versioned_library(root, "one", targets).unwrap();
         fs::write(&file, "second build").unwrap();
-        set_versioned_library(root, "two", Some(&file)).unwrap();
+        set_versioned_library(root, "two", targets).unwrap();
         let record = root.join(".rig-versioned.json");
         let owners = fs::read(&record).unwrap();
         let invalid = root.join(format!("libcommon{}.release", std::env::consts::DLL_SUFFIX));
         fs::write(&invalid, "invalid build").unwrap();
-        assert!(set_versioned_library(root, "two", Some(&invalid)).is_err());
+        assert!(set_versioned_library(root, "two", std::slice::from_ref(&invalid)).is_err());
         assert_eq!(fs::read(&record).unwrap(), owners);
         assert_eq!(fs::read_to_string(&invalid).unwrap(), "invalid build");
         assert_eq!(fs::read_to_string(&file).unwrap(), "second build");
-        set_versioned_library(root, "two", None).unwrap();
+        set_versioned_library(root, "two", &[]).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "second build");
-        set_versioned_library(root, "one", None).unwrap();
+        set_versioned_library(root, "one", &[]).unwrap();
         assert!(!file.exists());
         assert!(!record.exists());
         assert_eq!(fs::read_to_string(&invalid).unwrap(), "invalid build");
 
         fs::write(&file, "installed").unwrap();
-        set_versioned_library(root, "one", Some(&file)).unwrap();
+        set_versioned_library(root, "one", targets).unwrap();
         fs::write(&file, "user replacement").unwrap();
-        set_versioned_library(root, "one", None).unwrap();
+        set_versioned_library(root, "one", &[]).unwrap();
         assert_eq!(fs::read_to_string(file).unwrap(), "user replacement");
     }
 

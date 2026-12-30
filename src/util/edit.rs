@@ -253,7 +253,17 @@ pub fn patch_build_rs_link(root: &Path, name: &str, native_rel: &str) -> Result<
     let rel = native_rel.replace('\\', "/").replace('"', "\\\"");
     let (begin, end) = build_rs_markers(name);
     let block = format!(
-        "{begin}    {{\n        let dir = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"{rel}\");\n        println!(\"cargo:rustc-link-search=native={{}}\", dir.display());\n        if std::env::var_os(\"CARGO_CFG_UNIX\").is_some() {{\n            println!(\"cargo:rustc-link-arg=-Wl,-rpath,{{}}\", dir.display());\n        }}\n    }}\n{end}"
+        r#"{begin}    {{
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("{rel}");
+        println!("cargo:rustc-link-search=native={{}}", dir.display());
+        if std::env::var_os("CARGO_CFG_UNIX").is_some() {{
+            println!("cargo:rustc-link-arg=-Xlinker");
+            println!("cargo:rustc-link-arg=-rpath");
+            println!("cargo:rustc-link-arg=-Xlinker");
+            println!("cargo:rustc-link-arg={{}}", dir.display());
+        }}
+    }}
+{end}"#
     );
     let mut out = text;
     let block = if out.contains("\r\n") {

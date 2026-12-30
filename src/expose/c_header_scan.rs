@@ -8,19 +8,12 @@ use std::path::{Path, PathBuf};
 
 /// Scan header text for `ret name(args);` style prototypes.
 pub fn scan_header_text(text: &str) -> Vec<ExportFn> {
-    scan_declarations(text, None)
+    unambiguous_exports(scan_declarations(text, None))
 }
 
 fn scan_declarations(text: &str, cpp: Option<bool>) -> Vec<ExportFn> {
     let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let stripped = strip_c_comments(text);
-    let declarations = stripped
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .flat_map(str::split_whitespace)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let declarations = active_declarations(text, cpp);
     let cpp = cpp.unwrap_or_else(|| declarations.contains("extern \"C\""));
     // C++ linkage specs: `extern "C" {` … `}` blocks and `extern "C" int f(void);`.
     // Other braces (e.g. function bodies and classes) are not export scopes.
@@ -42,9 +35,7 @@ fn scan_declarations(text: &str, cpp: Option<bool>) -> Vec<ExportFn> {
             } else {
                 continue;
             };
-            if let Some(export) = parse_prototype_line(prototype)
-                && seen.insert(export.export_name.clone())
-            {
+            if let Some(export) = parse_prototype_line(prototype) {
                 out.push(export);
             }
         }
@@ -62,7 +53,6 @@ pub(super) fn scan_headers_for(paths: &[PathBuf], ecosystem: &str) -> Vec<Export
 
 fn scan_paths(paths: &[PathBuf], cpp: Option<bool>) -> Vec<ExportFn> {
     let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
     for p in paths {
         let Ok(text) = std::fs::read_to_string(p) else {
             continue;
@@ -71,37 +61,127 @@ fn scan_paths(paths: &[PathBuf], cpp: Option<bool>) -> Vec<ExportFn> {
             Some("hpp" | "hxx" | "hh") => Some(true),
             _ => cpp,
         };
-        for e in scan_declarations(&text, language) {
-            if seen.insert(e.export_name.clone()) {
-                out.push(e);
-            }
-        }
+        out.extend(scan_declarations(&text, language));
     }
-    out
+    unambiguous_exports(out)
 }
 
-fn strip_c_comments(text: &str) -> String {
+// Resolve each name once across all headers. Parameter names don't affect the ABI.
+fn unambiguous_exports(exports: Vec<ExportFn>) -> Vec<ExportFn> {
+    let mut by_name = std::collections::BTreeMap::<String, usize>::new();
+    let mut out: Vec<Option<ExportFn>> = Vec::new();
+    for export in exports {
+        let Some(&index) = by_name.get(&export.export_name) else {
+            by_name.insert(export.export_name.clone(), out.len());
+            out.push(Some(export));
+            continue;
+        };
+        if let Some(first) = &out[index]
+            && (first.ret != export.ret
+                || first
+                    .params
+                    .iter()
+                    .map(|p| &p.ty)
+                    .ne(export.params.iter().map(|p| &p.ty)))
+        {
+            out[index] = None;
+        }
+    }
+    out.into_iter().flatten().collect()
+}
+
+fn active_declarations(text: &str, cpp: Option<bool>) -> String {
+    let masked = mask_comments_and_literals(text);
+    let mut words = Vec::new();
+    let mut branches = Vec::new();
+    let mut active = true;
+    for line in masked.lines() {
+        let Some(directive) = line.trim_start().strip_prefix('#') else {
+            if active {
+                words.extend(line.split_whitespace());
+            }
+            continue;
+        };
+        let directive = directive.trim_start();
+        let (kind, expr) = directive.split_at(
+            directive
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(directive.len()),
+        );
+        match kind {
+            "if" | "ifdef" | "ifndef" => branches.push((active, active)),
+            "elif" | "else" => {}
+            "endif" => {
+                if let Some((parent, _)) = branches.pop() {
+                    active = parent;
+                }
+                continue;
+            }
+            _ => continue,
+        }
+
+        // An unknown condition leaves both this arm and later alternatives possible.
+        let Some((_, remaining)) = branches.last_mut() else {
+            continue;
+        };
+        let condition = match (kind, expr.trim()) {
+            ("else", _) => Some(true),
+            ("ifdef", "__cplusplus") | ("if" | "elif", "__cplusplus" | "defined(__cplusplus)") => {
+                cpp
+            }
+            ("ifndef", "__cplusplus") | ("if" | "elif", "!defined(__cplusplus)") => cpp.map(|v| !v),
+            ("if" | "elif", value) => value
+                .trim_matches(['(', ')', ' ', '\t'])
+                .parse::<u64>()
+                .ok()
+                .map(|n| n != 0),
+            _ => None,
+        };
+        active = *remaining && condition != Some(false);
+        *remaining &= condition != Some(true);
+    }
+    words.join(" ")
+}
+
+fn mask_comments_and_literals(text: &str) -> String {
+    // C splices physical lines before recognizing comments or directives.
+    let text = text.replace("\\\r\n", "").replace("\\\n", "");
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        let rest = chars.as_str();
+        match ch {
+            '/' if rest.starts_with('/') => {
+                chars.find(|&c| c == '\n');
+                out.push('\n');
             }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            '/' if rest.starts_with('*') => {
+                let Some((_, tail)) = rest[1..].split_once("*/") else {
+                    break;
+                };
+                chars = tail.chars();
+                out.push(' ');
             }
-            i = (i + 2).min(bytes.len());
-            out.push(' ');
-            continue;
+            '"' | '\'' => {
+                // Only the exact linkage literal has meaning to the prototype parser.
+                out.push_str(if ch == '"' && rest.starts_with("C\"") {
+                    "\"C\""
+                } else {
+                    "\"\""
+                });
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        chars.next();
+                    } else if c == ch {
+                        break;
+                    } else if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            _ => out.push(ch),
         }
-        out.push(bytes[i] as char);
-        i += 1;
     }
     out
 }
@@ -347,6 +427,81 @@ pub fn headers_under(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_declarations_cannot_shadow_the_active_signature() {
+        let exports = scan_header_text(
+            r#"
+            #ifndef API_H
+            #define API_H
+            #ifdef __cplusplus
+            extern "C" {
+            #endif
+            #if 0 /* old ABI */
+            int api(int value);
+            #if 1
+            int disabled(void);
+            #endif
+            #else
+            int api(int *value);
+            #endif
+            #ifdef __cplusplus
+            }
+            #endif
+            #endif
+            "#,
+        );
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].export_name, "api");
+        assert_eq!(
+            exports[0].params[0].ty,
+            FfiType::MutPtr(Box::new(FfiType::I32))
+        );
+    }
+
+    #[test]
+    fn unresolved_branches_withhold_only_conflicting_signatures() {
+        let exports = scan_header_text(
+            r#"
+            #if 0
+            extern "C" int disabled(void);
+            #endif
+            #if FEATURE
+            int api(int value);
+            int result(void);
+            int stable(int x);
+            #elif (1)
+            int api(int *value);
+            double result(void);
+            int stable(int y);
+            #else
+            int stable(double unreachable);
+            #endif
+            int after(void);
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["stable", "after"]);
+    }
+
+    #[test]
+    fn quoted_delimiters_and_comment_markers_do_not_change_scope() {
+        let exports = scan_header_text(
+            r#"
+            static const char *brace = "{";
+            int api(int value);
+            static const char *noise = "\"; int fake(void); // /*"; int next(void);
+            static const char quote = '\''; int quoted(void);
+            static const char open = '{';
+            /* " } int hidden(void); */
+            static const char *slash = "\\"; // ' } \
+            int still_commented(void);
+            int last(void);
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["api", "next", "quoted", "last"]);
+    }
 
     #[test]
     fn cpp_requires_c_linkage_even_in_h_files() {

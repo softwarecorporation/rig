@@ -35,6 +35,10 @@ pub fn build_cargo_cdylib(
         .arg("--manifest-path")
         .arg(artifacts.shim_dir.join("Cargo.toml"))
         .current_dir(&artifacts.shim_dir);
+    if !artifacts.passthrough {
+        // The generated guard must also be able to catch panics in dependencies.
+        cargo.env("CARGO_PROFILE_RELEASE_PANIC", "unwind");
+    }
     // Mach-O consumers must not record the ephemeral build path as a dependency.
     #[cfg(target_os = "macos")]
     cargo.args(["--", "-C"]).arg(format!(

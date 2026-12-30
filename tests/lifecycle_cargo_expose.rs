@@ -16,7 +16,9 @@ fn write_c_host(dir: &Path) {
 
 #[test]
 fn add_sync_remove_cargo_facade_on_c_host() {
-    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    let dir = tempfile::tempdir_in(workspace.path()).unwrap();
     write_c_host(dir.path());
 
     rig()

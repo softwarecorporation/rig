@@ -65,7 +65,10 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
         eprintln!("skip: cc missing");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("with,comma")
+        .tempdir()
+        .unwrap();
     let root = dir.path();
     std::fs::write(
         root.join("Cargo.toml"),
@@ -261,6 +264,41 @@ fn removing_a_default_output_preserves_a_second_dependency_using_it() {
 }
 
 #[test]
+fn cargo_native_outputs_cannot_share_the_shim_staging_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let package = root.join("vendor/probe");
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(package.join("src/lib.rs"), "pub fn answer() -> u8 { 42 }").unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    for native in [".rig/shims/probe", ".rig/shims/other/../probe/lib"] {
+        write_rig_toml(
+            root,
+            "c",
+            &format!(
+                "[dependencies.probe]\necosystem='cargo'\npath='vendor/probe'\n\
+                 [dependencies.probe.expose_opts]\nnative='{native}'\n"
+            ),
+        );
+        rig()
+            .current_dir(root)
+            .arg("sync")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "must be outside the shim directory",
+            ));
+        assert!(!root.join(".rig/shims/probe").exists());
+        assert!(!root.join(".rig/cache/cargo/probe").exists());
+        assert!(!root.join("src/rig_bindings/probe_ffi.h").exists());
+    }
+}
+
+#[test]
 fn removing_a_shared_cargo_library_uses_its_installed_name() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -429,6 +467,72 @@ fn makefile_versioned_library_publishes_regular_files_and_loads() {
     assert_eq!(std::fs::read_to_string(unrelated).unwrap(), "keep");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn makefile_regular_output_with_sibling_sonames_loads_and_cleans_up() {
+    if !have("make") || !have("cc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (flags, soname, full) = if cfg!(target_os = "macos") {
+        ("-dynamiclib", "libvendor.1.dylib", "libvendor.1.2.dylib")
+    } else {
+        (
+            "-shared -fPIC -Wl,-soname,libvendor.so.1",
+            "libvendor.so.1",
+            "libvendor.so.1.2",
+        )
+    };
+    let suffix = std::env::consts::DLL_SUFFIX;
+    let build = format!("all:\n\t$(CC) {flags} flatlib.c -o \"$(OUT)\"\n");
+    write_makefile_project(
+        root,
+        &format!(
+            "{build}\tcp \"$(OUT)\" \"$(dir $(OUT)){full}\"\n\
+             \tln -s {full} \"$(dir $(OUT)){soname}\"\n\
+             \tln -s {soname} \"$(dir $(OUT))libvendor{suffix}\"\n\
+             \tln -s \"$(notdir $(OUT))\" \"$(OUT).2\"\n"
+        ),
+    );
+    // A second dependency keeps rm from just deleting the whole directory.
+    write_flat_c_lib(&root.join("vendor/other"));
+    write_rig_toml(
+        root,
+        "c",
+        "[dependencies.flatlib]\necosystem='c'\npath='vendor/flatlib'\n\
+         [dependencies.other]\necosystem='c'\npath='vendor/other'\n\
+         [dependencies.other.expose_opts]\nnative='target/rig/flatlib'\n",
+    );
+    rig().current_dir(root).arg("sync").assert().success();
+    let native = root.join("target/rig/flatlib");
+    let out = native.join(format!("libflatlib_native{suffix}"));
+    let replaced = native.join(format!("libflatlib_native{suffix}.2"));
+    for file in [&out, &native.join(soname), &native.join(full), &replaced] {
+        assert!(file.symlink_metadata().unwrap().is_file(), "{file:?}");
+    }
+    assert_flatlib_loads(root);
+
+    std::fs::remove_file(&replaced).unwrap();
+    std::os::unix::fs::symlink(&out, &replaced).unwrap();
+    std::fs::write(
+        root.join("vendor/flatlib/Makefile"),
+        format!("{build}\tln -s \"$(notdir $(OUT))\" \"$(dir $(OUT)){soname}\"\n"),
+    )
+    .unwrap();
+    rig().current_dir(root).arg("sync").assert().success();
+    assert!(!native.join(full).exists());
+    assert!(native.join(soname).symlink_metadata().unwrap().is_file());
+    assert_flatlib_loads(root);
+    rig()
+        .current_dir(root)
+        .args(["rm", "flatlib"])
+        .assert()
+        .success();
+    assert!(!out.exists() && !native.join(soname).exists());
+    assert_eq!(replaced.read_link().unwrap(), out);
+}
+
 #[cfg(unix)]
 #[test]
 fn makefile_rejects_library_symlink_escaping_staging() {
@@ -441,8 +545,18 @@ fn makefile_rejects_library_symlink_escaping_staging() {
     std::fs::create_dir_all(&native).unwrap();
     std::fs::write(native.join("outside"), "keep").unwrap();
     // From .rig-save-*/new, neither an existing nor a dangling link may escape.
-    for target in ["../../outside", "../../missing"] {
-        write_makefile_project(root, &format!("all:\n\tln -s {target} \"$(OUT)\"\n"));
+    for recipe in [
+        r#"ln -s ../../outside "$(OUT)""#,
+        r#"ln -s ../../missing "$(OUT)""#,
+        r#"touch "$(OUT)"; ln -s ../../outside "$(OUT).1""#,
+        r#"touch "$(OUT)"; ln -s "$(OUT)" "$(OUT).1""#,
+        r#"touch "$(OUT)"; ln -s "$(notdir $(OUT)).2" "$(OUT).1""#,
+        r#"touch "$(OUT)"; mkdir "$(OUT).2"; ln -s "$(notdir $(OUT)).2" "$(OUT).1""#,
+        r#"touch "$(OUT)"; ln -s "$(notdir $(OUT))" "$(OUT).txt""#,
+        r#"touch "$(OUT)" "$(OUT).txt"; ln -s "$(notdir $(OUT)).txt" "$(OUT).1""#,
+        r#"touch "$(OUT)"; ln -s "$(notdir $(OUT)).2" "$(OUT).1"; ln -s "$(notdir $(OUT)).1" "$(OUT).2""#,
+    ] {
+        write_makefile_project(root, &format!("all:\n\t{recipe}\n"));
         rig()
             .current_dir(root)
             .arg("sync")
@@ -740,10 +854,16 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
     rig().current_dir(root).arg("init").assert().success();
     rig()
         .current_dir(root)
+        .env("CARGO_PROFILE_RELEASE_PANIC", "abort")
         .args(["add", "--rust", "path:vendor/boom"])
         .assert()
         .success();
-    rig().current_dir(root).arg("sync").assert().success();
+    rig()
+        .current_dir(root)
+        .env("CARGO_PROFILE_RELEASE_PANIC", "abort")
+        .arg("sync")
+        .assert()
+        .success();
     assert_eq!(
         std::fs::read_to_string(boom.join("build-count")).unwrap(),
         "x"
