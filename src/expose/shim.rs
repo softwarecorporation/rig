@@ -635,20 +635,20 @@ fn rig_guard_src(prefix: &str) -> String {
     format!(
         r#"
 struct RigPanicState {{
-    messages: Vec<std::ffi::CString>,
+    messages: std::vec::Vec<std::ffi::CString>,
     failed: bool,
 }}
 
 thread_local! {{
     static RIG_LAST_PANIC: std::cell::RefCell<RigPanicState> =
-        const {{ std::cell::RefCell::new(RigPanicState {{ messages: Vec::new(), failed: false }}) }};
+        const {{ std::cell::RefCell::new(RigPanicState {{ messages: std::vec::Vec::new(), failed: false }}) }};
 }}
 
 /// Contain panics at the C ABI boundary: a panic yields `fallback` instead of
 /// unwinding into (or aborting) the foreign caller, and is recorded for
 /// `{prefix}_last_panic` while thread-local storage remains available.
 #[allow(dead_code)]
-fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
+fn rig_guard<R>(fallback: R, f: impl std::ops::FnOnce() -> R) -> R {{
     // A callback can return a nested diagnostic pointer through the outer call.
     // Only entry to another call ends the lifetime of those strings.
     let _ = RIG_LAST_PANIC.try_with(|p| {{
@@ -666,7 +666,7 @@ fn rig_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {{
             let msg = payload
                 .downcast_ref::<&str>()
                 .map(|s| s.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .or_else(|| payload.downcast_ref::<std::string::String>().cloned())
                 .unwrap_or_else(|| "panic".to_string());
             // A panic_any payload may itself panic on Drop. Never run another
             // untrusted destructor on the secondary payload.
@@ -1269,8 +1269,8 @@ fn generic_lib_rs_with_wraps(
 
 use std::os::raw::c_char;
 
-#[allow(dead_code, unused_imports)]
-use {safe};
+// Link even marker-only dependencies without binding their names over the helpers.
+extern crate {safe} as _;
 {guard}
 /// Façade ABI revision (2 when auto-wrap exports are present).
 #[no_mangle]
@@ -1364,7 +1364,6 @@ mod tests {
         assert!(lib.contains("fn sha2_version"));
         assert!(lib.contains("fn sha2_name"));
         assert!(!lib.contains("_rig_version"));
-        assert!(lib.contains("use sha2"));
         let hdr = generic_header("sha2", "sha2_ffi");
         assert!(hdr.contains("sha2_abi_version"));
         assert!(hdr.contains("sha2_name"));
@@ -1374,7 +1373,7 @@ mod tests {
     fn hyphenated_crate_idents() {
         let lib = generic_lib_rs("crypto-common", "0.1.0");
         assert!(lib.contains("fn crypto_common_abi_version"));
-        assert!(lib.contains("use crypto_common"));
+        assert!(lib.contains("extern crate crypto_common"));
     }
 
     #[test]

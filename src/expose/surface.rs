@@ -267,10 +267,12 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
             }
         }
         let args = arg_exprs.join(", ");
+        // Resolve the dependency in the extern prelude even when its name is
+        // also a type in the generated façade (for example, RigPanicState).
         let call = if e.is_unsafe {
-            format!("unsafe {{ {callee}({args}) }}")
+            format!("unsafe {{ ::{callee}({args}) }}")
         } else {
-            format!("{callee}({args})")
+            format!("::{callee}({args})")
         };
         let body_core = match e.ret_adapt {
             TypeAdapt::Identity | TypeAdapt::StrSlice | TypeAdapt::ByteSlice => call,

@@ -656,6 +656,39 @@ fn d_host_registry_dep_in_dub_sdl() {
 }
 
 #[test]
+fn facade_links_dependencies_named_after_panic_helpers_and_prelude_types() {
+    for name in [
+        "rig_guard",
+        "RigPanicState",
+        "RIG_LAST_PANIC",
+        "Vec",
+        "String",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Makefile"), "all:\n").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let dep = root.join("vendor").join(name);
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n"),
+        )
+        .unwrap();
+        std::fs::write(dep.join("src/lib.rs"), "pub fn value() -> i32 { 42 }").unwrap();
+        rig().current_dir(root).arg("init").assert().success();
+        rig()
+            .current_dir(root)
+            .args(["add", "--rust", &format!("path:vendor/{name}")])
+            .assert()
+            .success();
+        let header =
+            std::fs::read_to_string(root.join(format!("src/rig_bindings/{name}.h"))).unwrap();
+        assert!(header.contains(&format!("{name}_value(")), "{header}");
+    }
+}
+
+#[test]
 fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
     if !have("cc") {
         eprintln!("skip: cc missing");
