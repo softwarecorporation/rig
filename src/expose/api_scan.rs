@@ -2514,7 +2514,7 @@ impl SynScan {
         // imports used by public edges. Count each declaration only once in aliases.
         let (modules, sources) = self.import_sources(&self.uses);
         // Resolve macro paths before dropping imports with unknown parents.
-        // Keep the original sources for callable paths, even after expansion.
+        // Only original sources whose prefixes survive expansion can be callable.
         let mut expanded = ExpandedTypes::default();
         self.macros.modules = modules;
         self.macros.reserve(
@@ -2556,7 +2556,13 @@ impl SynScan {
         let (_, paths) = self.import_sources(&uses);
         for (index, (edge, paths)) in uses.into_iter().zip(paths).enumerate() {
             let original = sources.get(index);
-            if original.is_none() && paths.is_empty() {
+            if let Some(old) = original {
+                // A generated named import can shadow a glob-supplied prefix.
+                // Keep the old route for claims, never for the callee's signature.
+                if !old.is_empty() && old.keys().ne(paths.keys()) {
+                    self.uses[index].conditional = true;
+                }
+            } else if paths.is_empty() {
                 self.declared_types.extend(edge.unresolved_type());
             }
             for source in paths.into_keys() {
@@ -5565,6 +5571,49 @@ pub use api::{keep, hidden, conditional};
             callees(&report),
             [("probe_keep".into(), "probe::keep".into())]
         );
+    }
+
+    #[test]
+    fn scanner_withholds_reexports_when_generated_imports_change_glob_prefixes() {
+        for (generated, shadowed) in [
+            ("use crate::narrow as selected;", true),
+            ("use crate::narrow::{self as selected};", true),
+            ("use self::n as selected; use crate::narrow as n;", true),
+            ("#[cfg(unix)] use crate::narrow as selected;", true),
+            ("#[cfg(any())] use crate::narrow as selected;", false),
+            ("use crate::narrow::f as selected;", false),
+            ("use crate::group::selected;", false),
+        ] {
+            let source = format!(
+                r#"
+mod group {{
+    pub mod selected {{ pub fn f(x: u64) -> u64 {{ x }} }}
+    pub mod stable {{ pub fn keep() {{}} }}
+}}
+mod narrow {{ pub fn f(x: u8) -> u8 {{ x }} }}
+macro_rules! choose {{ () => {{ {generated} pub use crate::narrow::f as generated_only; }}; }}
+pub mod api {{
+    use crate::group::*;
+    choose!();
+    pub use self::selected::f;
+    pub use self::stable::keep;
+}}
+"#
+            );
+            let report = scan_lib("probe", &[("src/lib.rs", &source)]);
+            let keep = ("probe_api_keep".to_owned(), "probe::api::keep".to_owned());
+            if shadowed {
+                assert_eq!(callees(&report), [keep], "{generated}");
+            } else {
+                assert_eq!(
+                    callees(&report),
+                    [("probe_api_f".into(), "probe::api::f".into()), keep],
+                    "{generated}"
+                );
+                assert_eq!(report.exports[0].params[0].ty, FfiType::U64);
+                assert_eq!(report.exports[0].ret, FfiType::U64);
+            }
+        }
     }
 
     #[test]
