@@ -683,7 +683,7 @@ fn facade_links_dependencies_named_after_panic_helpers_and_prelude_types() {
             .assert()
             .success();
         let header =
-            std::fs::read_to_string(root.join(format!("src/rig_bindings/{name}.h"))).unwrap();
+            std::fs::read_to_string(root.join(format!("src/rig_bindings/{name}_ffi.h"))).unwrap();
         assert!(header.contains(&format!("{name}_value(")), "{header}");
     }
 }
