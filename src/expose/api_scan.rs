@@ -1092,18 +1092,24 @@ struct MacroRule {
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct MacroScope {
     last: Option<usize>,
+    // A later expansion can introduce a textual rule at an earlier call site.
+    last_call: Option<usize>,
     // Where lookup resumes if a rule or its entire importing module is absent.
     fallbacks: BTreeMap<usize, Option<usize>>,
     // (local name, target path, conditional), innermost last.
     block_imports: Vec<(String, Vec<String>, bool)>,
+    in_block: bool,
 }
 
+#[derive(Clone)]
 struct MacroCall {
     path: Vec<String>,
     args: TokenStream,
     item: bool,
     scope: MacroScope,
     module: Vec<String>,
+    // Only top-level calls in an expansion can introduce rules in its caller.
+    parent: Option<usize>,
 }
 
 #[derive(Default)]
@@ -1113,6 +1119,8 @@ struct MacroLinkage {
     scope: MacroScope,
     rules: Vec<MacroRule>,
     exported: BTreeMap<Vec<String>, BTreeSet<usize>>,
+    // Bare imports can also refer to a rule introduced by an earlier invocation.
+    textual_imports: Vec<(String, Vec<String>, MacroScope)>,
     modules: ModuleIndex,
     invocations: Vec<MacroCall>,
 }
@@ -1222,16 +1230,23 @@ impl MacroLinkage {
             return;
         }
         self.resolve_imports(uses);
-        for root in std::mem::take(&mut self.invocations) {
-            let name = root.path.last().unwrap().clone();
-            self.invocations.push(root);
+        let mut generated = BTreeMap::new();
+        let mut opaque_calls = Vec::new();
+        for root in 0..self.invocations.len() {
+            let name = self.invocations[root].path.last().unwrap().clone();
+            let mut pending = vec![root];
             let mut seen = BTreeSet::new();
-            while let Some(call) = self.invocations.pop() {
+            while let Some(site) = pending.pop() {
+                let call = &self.invocations[site];
                 let ids = self.resolve(&call.scope, &call.module, &call.path);
-                if ids.is_empty() && !self.reserve_opaque(&call, None, prefix, report) {
-                    report.unresolved_linker_macro = Some(name);
-                    return;
+                if ids.is_empty() {
+                    if !self.reserve_opaque(site, None, prefix, report, &mut opaque_calls) {
+                        report.unresolved_linker_macro = Some(name);
+                        return;
+                    }
+                    continue;
                 }
+                let call = call.clone();
                 for id in ids {
                     if !seen.insert((
                         id,
@@ -1244,47 +1259,154 @@ impl MacroLinkage {
                     }
                     self.scope = call.scope.clone();
                     let first_generated = self.rules.len();
+                    let first_call = self.invocations.len();
                     // Recursive forwarding can change the module or introduce
                     // fresh bindings each time. Bound structural expansion too.
                     let parsed = seen.len() <= 128
                         && macro_output(self.rules[id].body.clone(), call.args.clone())
-                            .is_some_and(|body| {
-                                LinkerSymbols {
-                                    report,
-                                    macros: self,
-                                    module: call.module.clone(),
-                                    disabled: false,
-                                }
-                                .visit_output(body, call.item)
-                            });
-                    // Other calls already captured their scopes and imports. A
-                    // rule confined to a nested block is safe; an escaping rule
-                    // could change which linker symbols those calls emit.
-                    let generated_export = self.rules.len() > first_generated
-                        && self
-                            .exported
-                            .values()
-                            .any(|ids| ids.range(first_generated..).next().is_some());
-                    if self.scope.last != call.scope.last
-                        || generated_export
-                        || report.unresolved_linker_macro.is_some()
-                        || (!parsed && !self.reserve_opaque(&call, Some(id), prefix, report))
-                    {
+                            .is_some_and(|body| call.visit_output(body, self, report));
+                    pending.extend(first_call..self.invocations.len());
+                    let mut child = self.scope.last_call;
+                    while let Some(index) = child.filter(|&i| i >= first_call) {
+                        self.invocations[index].parent = Some(site);
+                        child = self.invocations[index].scope.last_call;
+                    }
+                    // Other calls already captured their scopes and imports. Only
+                    // rules that escape the expansion can change those bindings.
+                    let mut current = self.scope.last;
+                    while let Some(id) = current.filter(|&id| id >= first_generated) {
+                        generated.insert(id, (site, root));
+                        current = self.rules[id].previous;
+                    }
+                    if self.rules.len() > first_generated {
+                        for ids in self.exported.values() {
+                            for &id in ids.range(first_generated..) {
+                                generated.insert(id, (site, root));
+                            }
+                        }
+                    }
+                    let reserved = parsed
+                        || self.reserve_opaque(site, Some(id), prefix, report, &mut opaque_calls);
+                    if report.unresolved_linker_macro.is_some() || !reserved {
                         report.unresolved_linker_macro = Some(name);
                         return;
                     }
                 }
             }
         }
+        if generated.is_empty() {
+            return;
+        }
+        for (name, dest, scope) in &self.textual_imports {
+            for (&id, &(site, _)) in &generated {
+                if *name == self.rules[id].name && self.can_see_generated(scope, name, site) {
+                    self.exported.entry(dest.clone()).or_default().insert(id);
+                }
+            }
+        }
+        self.resolve_imports(uses);
+        // A nested call inside opaque tokens inherits its caller's scope, not
+        // its arguments. Without a known argument list, consider every arm.
+        let direct = self
+            .invocations
+            .iter()
+            .map(|call| (call, call.path.as_slice(), Some(&call.args)));
+        let nested = opaque_calls
+            .iter()
+            .map(|(site, name)| (&self.invocations[*site], std::slice::from_ref(name), None));
+        for (call, path, args) in direct.chain(nested) {
+            let resolved = self.resolve(&call.scope, &call.module, path);
+            for (&id, &(site, root)) in &generated {
+                let rule = &self.rules[id];
+                if !resolved.contains(&id) {
+                    let [name] = path else { continue };
+                    let imported = call.scope.block_imports.iter().any(|(alias, target, _)| {
+                        alias == name
+                            && matches!(target.as_slice(), [source] if *source == rule.name)
+                    });
+                    if (*name != rule.name && !imported)
+                        || !self.can_see_generated(&call.scope, &rule.name, site)
+                    {
+                        continue;
+                    }
+                }
+                let output = args.and_then(|a| macro_output(rule.body.clone(), a.clone()));
+                let mut tokens = MacroTokens::default();
+                if let Some(body) = &output {
+                    tokens.collect(body.clone(), prefix);
+                } else {
+                    tokens.collect(rule.body.clone(), prefix);
+                    if let Some(args) = args {
+                        tokens.collect(args.clone(), prefix);
+                    }
+                }
+                if !tokens.no_mangle
+                    && !tokens.export_name
+                    && !tokens.computed
+                    && tokens.calls.is_empty()
+                {
+                    continue;
+                }
+                // A linkage token can belong to a disabled item. Check a known
+                // arm in isolation, without publishing any of its bindings.
+                if let Some(body) = output {
+                    let mut local = Self::default();
+                    let mut symbols = ScanReport::default();
+                    if call.visit_output(body, &mut local, &mut symbols)
+                        && symbols.unresolved_linker_macro.is_none()
+                        && symbols.upstream_symbols.is_empty()
+                        && local.invocations.is_empty()
+                        && local.scope.last.is_none()
+                        && local.exported.is_empty()
+                    {
+                        continue;
+                    }
+                }
+                report.unresolved_linker_macro = self.invocations[root].path.last().cloned();
+                return;
+            }
+        }
+    }
+
+    fn can_see_generated(&self, scope: &MacroScope, name: &str, mut site: usize) -> bool {
+        let mut previous = scope.last_call;
+        while let Some(index) = previous {
+            // Expansion children were appended after their parents. Follow a
+            // forwarded definition back to the call visible in this scope.
+            while site > index {
+                let Some(parent) = self.invocations[site].parent else {
+                    return false;
+                };
+                site = parent;
+            }
+            let before = &self.invocations[index].scope;
+            if index == site {
+                // A definite intervening rule shadows the generated binding.
+                let mut current = scope.last;
+                while let Some(id) = current
+                    && current != before.last
+                {
+                    if self.rules[id].name == name && !scope.fallbacks.contains_key(&id) {
+                        return false;
+                    }
+                    current = self.rules[id].previous;
+                }
+                return true;
+            }
+            previous = before.last_call;
+        }
+        false
     }
 
     fn reserve_opaque(
         &self,
-        call: &MacroCall,
+        site: usize,
         rule: Option<usize>,
         prefix: &str,
         report: &mut ScanReport,
+        opaque_calls: &mut Vec<(usize, String)>,
     ) -> bool {
+        let call = &self.invocations[site];
         let mut tokens = MacroTokens::default();
         tokens.collect(call.args.clone(), prefix);
         // An opaque item generator can receive the façade name directly,
@@ -1296,9 +1418,16 @@ impl MacroLinkage {
         if let Some(id) = rule {
             seen.insert(id);
             tokens.collect(self.rules[id].body.clone(), prefix);
+            if tokens.computed {
+                // A callback passed as an identifier can invoke a generated rule.
+                let mut args = MacroTokens::default();
+                args.collect(call.args.clone(), "");
+                opaque_calls.extend(args.identifiers.into_iter().map(|name| (site, name)));
+            }
         }
         while let Some(callee) = tokens.calls.pop_first() {
-            let ids = self.resolve(&call.scope, &call.module, &[callee]);
+            let ids = self.resolve(&call.scope, &call.module, std::slice::from_ref(&callee));
+            opaque_calls.push((site, callee));
             tokens.computed |= ids.is_empty();
             for id in ids {
                 if seen.insert(id) {
@@ -1328,24 +1457,37 @@ struct LinkerSymbols<'a> {
     disabled: bool,
 }
 
-impl LinkerSymbols<'_> {
-    fn visit_output(&mut self, body: TokenStream, item: bool) -> bool {
-        if item {
+impl MacroCall {
+    fn visit_output(
+        &self,
+        body: TokenStream,
+        macros: &mut MacroLinkage,
+        report: &mut ScanReport,
+    ) -> bool {
+        let mut visitor = LinkerSymbols {
+            report,
+            macros,
+            module: self.module.clone(),
+            disabled: false,
+        };
+        if self.item {
             let Ok(file) = syn::parse2::<syn::File>(body) else {
                 return false;
             };
-            self.visit_file(&file);
+            visitor.visit_file(&file);
         } else {
             let Ok(stmts) = syn::Block::parse_within.parse2(body) else {
                 return false;
             };
             for stmt in &stmts {
-                self.visit_stmt(stmt);
+                visitor.visit_stmt(stmt);
             }
         }
         true
     }
+}
 
+impl LinkerSymbols<'_> {
     fn record(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
         if !self.disabled && !attrs.is_empty() {
             match linker_names(attrs, &ident.unraw().to_string(), true) {
@@ -1357,6 +1499,7 @@ impl LinkerSymbols<'_> {
 
     fn invocation(&mut self, mac: &syn::Macro, item: bool) {
         if !self.disabled {
+            let site = self.macros.invocations.len();
             self.macros.invocations.push(MacroCall {
                 path: mac
                     .path
@@ -1368,7 +1511,9 @@ impl LinkerSymbols<'_> {
                 item,
                 scope: self.macros.scope.clone(),
                 module: self.module.clone(),
+                parent: None,
             });
+            self.macros.scope.last_call = Some(site);
         }
     }
 }
@@ -1439,8 +1584,45 @@ impl Visit<'_> for LinkerSymbols<'_> {
         self.invocation(mac, false);
     }
 
+    fn visit_item_use(&mut self, item: &syn::ItemUse) {
+        if self.disabled
+            || self.macros.scope.in_block
+            || item.leading_colon.is_some()
+            || cfg_disabled(&item.attrs)
+        {
+            return;
+        }
+        // `pub(crate) use local as alias` turns a textual macro into a
+        // path-based binding. Capture the definition visible at the use,
+        // including when the import itself is generated.
+        SynScan::for_each_use(&item.tree, Vec::new(), &mut |path, alias, type_only| {
+            if !type_only && let ([source], Some(name)) = (path.as_slice(), alias) {
+                let source = plain_ident(source).to_owned();
+                let dest = binding_key(&self.module, &name);
+                let ids = self.macros.resolve(
+                    &self.macros.scope,
+                    &self.module,
+                    std::slice::from_ref(&source),
+                );
+                if !ids.is_empty() {
+                    self.macros
+                        .exported
+                        .entry(dest.clone())
+                        .or_default()
+                        .extend(ids);
+                }
+                if self.macros.scope.last_call.is_some() {
+                    self.macros
+                        .textual_imports
+                        .push((source, dest, self.macros.scope.clone()));
+                }
+            }
+        });
+    }
+
     fn visit_block(&mut self, block: &syn::Block) {
         let outer = self.macros.scope.clone();
+        self.macros.scope.in_block = true;
         // Unlike textual rules, a block import is visible before its statement.
         for stmt in &block.stmts {
             if let syn::Stmt::Item(syn::Item::Use(item)) = stmt
@@ -1928,24 +2110,6 @@ impl SynScan {
                 !conditional,
                 restricted_to.unwrap_or(0),
             );
-        }
-        // `pub(crate) use local as alias` turns a textual macro into a
-        // path-based binding. Capture the definition visible at the use.
-        if !type_only
-            && item.leading_colon.is_none()
-            && prefix.len() == 1
-            && let Some(name) = &alias
-        {
-            let ids = self
-                .macros
-                .resolve(&self.macros.scope, module, &path_key(&prefix));
-            if !ids.is_empty() {
-                self.macros
-                    .exported
-                    .entry(binding_key(module, name))
-                    .or_default()
-                    .extend(ids);
-            }
         }
         let import = |source| Reexport {
             source,
@@ -3435,6 +3599,72 @@ macro_rules! unused { () => { #[no_mangle] fn probe_api_keep() {} }; }
                 ("probe_api_keep".into(), "probe::api::keep".into()),
             ]
         );
+    }
+
+    #[test]
+    fn scanner_accepts_unused_and_called_generated_helpers_without_linkage() {
+        let define = r#"
+macro_rules! define { () => {
+    macro_rules! helper { () => { 1u8 }; }
+}; }
+define!();
+"#;
+        for body in ["7", "helper!()", "dbg!(helper!())"] {
+            let source = format!("{define}\npub fn keep() -> u8 {{ {body} }}");
+            let report = scan_lib("probe", &[("src/lib.rs", &source)]);
+            assert!(report.unresolved_linker_macro.is_none(), "{body}");
+            assert_eq!(
+                callees(&report),
+                [("probe_keep".into(), "probe::keep".into())],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_checks_generated_linkage_only_at_reachable_calls() {
+        let define = r#"
+macro_rules! define { () => {
+    macro_rules! emit {
+        () => { #[no_mangle] static probe_keep: u8 = 7; };
+        (skip) => {};
+        (off) => { #[cfg(any())] #[no_mangle] static probe_keep: u8 = 7; };
+    }
+}; }
+define!();
+"#;
+        for usage in [
+            "",
+            "emit!(skip);",
+            "emit!(off);",
+            "#[cfg(any())] emit!();",
+            "macro_rules! emit { () => {} } emit!();",
+        ] {
+            let source = format!("{define}\n{usage}\npub fn keep() {{}}");
+            let report = scan_lib("probe", &[("src/lib.rs", &source)]);
+            assert!(report.unresolved_linker_macro.is_none(), "{usage}");
+            assert_eq!(
+                callees(&report),
+                [("probe_keep".into(), "probe::keep".into())],
+                "{usage}"
+            );
+        }
+        for usage in [
+            "pub(crate) use emit as alias; alias!();",
+            "macro_rules! bind { () => { pub(crate) use emit as alias; }; } bind!(); alias!();",
+            "macro_rules! forward { () => { emit!(); }; } forward!();",
+            "macro_rules! apply { ($m:ident) => { $m!(); }; } apply!(emit);",
+            "#[cfg(feature = \"extra\")] macro_rules! emit { () => {} } emit!();",
+        ] {
+            let source = format!("{define}\n{usage}\npub fn keep() {{}}");
+            let report = scan_lib("probe", &[("src/lib.rs", &source)]);
+            assert_eq!(
+                report.unresolved_linker_macro.as_deref(),
+                Some("define"),
+                "{usage}"
+            );
+            assert!(report.exports.is_empty(), "{usage}");
+        }
     }
 
     #[test]
