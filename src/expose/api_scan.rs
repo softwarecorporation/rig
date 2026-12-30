@@ -373,8 +373,10 @@ pub struct ExportFn {
 #[derive(Debug, Clone, Default)]
 pub struct ScanReport {
     pub exports: Vec<ExportFn>,
-    /// Explicit linker names, including definitions the façade cannot call.
+    /// Possible linker names, including definitions the façade cannot call.
     pub(crate) upstream_symbols: std::collections::HashSet<String>,
+    /// When set, this macro's linker names are unknown and no wrappers were allocated.
+    pub unresolved_linker_macro: Option<String>,
     pub skipped_generics: usize,
     pub skipped_async: usize,
     pub skipped_unfriendly: usize,
@@ -680,12 +682,17 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         types: BTreeMap::new(),
         declared_types: Vec::new(),
         unresolved_globs: BTreeMap::new(),
+        macros: MacroLinkage::default(),
         active: BTreeSet::new(),
     };
     let Some(lib) = lib else {
         return scan.report;
     };
     scan.walk_file(&lib, &[], Scope::Public, lib.parent().unwrap_or(crate_root));
+    scan.macros.reserve(&mut scan.report);
+    if scan.report.unresolved_linker_macro.is_some() {
+        return scan.report;
+    }
     scan.resolve_imports();
 
     // Two distinct values reaching the same glob name make that Rust path
@@ -919,21 +926,152 @@ struct SynScan {
     // How far each module's unresolved globs can be forwarded.
     // Item macros can also contribute unknown public names (depth zero).
     unresolved_globs: BTreeMap<Vec<String>, usize>,
+    macros: MacroLinkage,
     active: BTreeSet<PathBuf>,
+}
+
+// Ordinary macro_rules! substitution can only copy identifiers and literals
+// from the rule or its arguments. Keep just possible façade names, not a
+// second Rust parser or an expansion of every repetition and matching arm.
+#[derive(Default)]
+struct MacroTokens {
+    identifiers: BTreeSet<String>,
+    literals: BTreeSet<String>,
+    calls: BTreeSet<String>,
+    item_call: bool,
+    no_mangle: bool,
+    export_name: bool,
+    computed: bool,
+}
+
+impl MacroTokens {
+    fn collect(&mut self, tokens: proc_macro2::TokenStream, prefix: &str) {
+        use proc_macro2::{Delimiter, Spacing, TokenTree};
+        let mut groups = vec![tokens.into_iter().peekable()];
+        while let Some(tokens) = groups.last_mut() {
+            let Some(token) = tokens.next() else {
+                groups.pop();
+                continue;
+            };
+            let (name, candidates) = match token {
+                TokenTree::Ident(id) => {
+                    let name = id.unraw().to_string();
+                    self.no_mangle |= name == "no_mangle";
+                    self.export_name |= name == "export_name";
+                    if let Some(TokenTree::Punct(p)) = tokens.peek()
+                        && p.as_char() == '!'
+                        && p.spacing() == Spacing::Alone
+                    {
+                        self.calls.insert(name.clone());
+                    }
+                    (name, &mut self.identifiers)
+                }
+                TokenTree::Literal(lit) => match syn::Lit::new(lit) {
+                    syn::Lit::Str(s) => (s.value(), &mut self.literals),
+                    _ => continue,
+                },
+                TokenTree::Group(group) => {
+                    groups.push(group.stream().into_iter().peekable());
+                    continue;
+                }
+                TokenTree::Punct(p) => {
+                    // Metavariable expressions such as ${concat(...)} can synthesize names.
+                    self.computed |= p.as_char() == '$'
+                        && matches!(tokens.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace);
+                    continue;
+                }
+            };
+            if name.starts_with(prefix) {
+                candidates.insert(name);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct MacroLinkage {
+    rules: BTreeMap<String, MacroTokens>,
+    invocations: BTreeMap<String, MacroTokens>,
+}
+
+impl MacroLinkage {
+    // Resolve after walking all files: a call can precede a definition in a
+    // different module. Union same-named rules and follow forwarding macros
+    // once per name, without treating unused definitions as actual exports.
+    fn reserve(&self, report: &mut ScanReport) {
+        for (name, args) in &self.invocations {
+            let mut pending = vec![args];
+            let mut seen = BTreeSet::new();
+            let mut reachable = Vec::new();
+            let mut computed = false;
+            while let Some(tokens) = pending.pop() {
+                reachable.push(tokens);
+                computed |= tokens.computed;
+                for callee in &tokens.calls {
+                    if !seen.insert(callee) {
+                        continue;
+                    }
+                    if let Some(body) = self.rules.get(callee) {
+                        pending.push(body);
+                    } else {
+                        computed = true;
+                    }
+                }
+            }
+            let no_mangle = reachable.iter().any(|t| t.no_mangle);
+            let export_name = reachable.iter().any(|t| t.export_name);
+            // An opaque item generator can receive the façade name directly,
+            // even if its linker attribute is hidden behind a callback.
+            let named_item =
+                args.item_call && (!args.identifiers.is_empty() || !args.literals.is_empty());
+            if computed && (no_mangle || export_name || named_item) {
+                report.unresolved_linker_macro = Some(name.clone());
+                return;
+            }
+            for tokens in reachable {
+                if no_mangle {
+                    report
+                        .upstream_symbols
+                        .extend(tokens.identifiers.iter().cloned());
+                }
+                if export_name {
+                    report
+                        .upstream_symbols
+                        .extend(tokens.literals.iter().cloned());
+                }
+            }
+        }
+    }
 }
 
 // Block-local definitions can export linker symbols, but must never add
 // module bindings or callable Rust paths to the API walk.
 struct LinkerSymbols<'a> {
-    names: &'a mut std::collections::HashSet<String>,
+    report: &'a mut ScanReport,
+    macros: &'a mut MacroLinkage,
+    prefix: &'a str,
     disabled: bool,
 }
 
 impl LinkerSymbols<'_> {
     fn record(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
         if !self.disabled && !attrs.is_empty() {
-            self.names
-                .extend(linker_names(attrs, &ident.unraw().to_string(), true));
+            match linker_names(attrs, &ident.unraw().to_string(), true) {
+                Ok(names) => self.report.upstream_symbols.extend(names),
+                Err(mac) => self.report.unresolved_linker_macro = Some(mac),
+            }
+        }
+    }
+
+    fn invocation(&mut self, mac: &syn::Macro, item: bool) {
+        if !self.disabled
+            && let Some(segment) = mac.path.segments.last()
+        {
+            let name = segment.ident.unraw().to_string();
+            let args = self.macros.invocations.entry(name.clone()).or_default();
+            args.calls.insert(name);
+            args.item_call |= item;
+            args.collect(mac.tokens.clone(), self.prefix);
         }
     }
 }
@@ -965,6 +1103,36 @@ impl Visit<'_> for LinkerSymbols<'_> {
 
     fn visit_attribute(&mut self, attr: &syn::Attribute) {
         self.disabled |= cfg_disabled(std::slice::from_ref(attr));
+    }
+
+    fn visit_item_macro(&mut self, item: &syn::ItemMacro) {
+        if self.disabled || cfg_disabled(&item.attrs) {
+            return;
+        }
+        if let Some(ident) = &item.ident {
+            self.macros
+                .rules
+                .entry(ident.unraw().to_string())
+                .or_default()
+                .collect(item.mac.tokens.clone(), self.prefix);
+        } else {
+            self.invocation(&item.mac, true);
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &syn::Macro) {
+        self.invocation(mac, false);
+    }
+
+    fn visit_use_rename(&mut self, rename: &syn::UseRename) {
+        if !self.disabled {
+            self.macros
+                .rules
+                .entry(rename.rename.unraw().to_string())
+                .or_default()
+                .calls
+                .insert(rename.ident.unraw().to_string());
+        }
     }
 
     fn visit_item_fn(&mut self, f: &syn::ItemFn) {
@@ -1059,13 +1227,13 @@ impl SynScan {
         let result = match syn::parse_file(&text) {
             Ok(f) if !cfg_disabled(&f.attrs) => {
                 let scope = scope.nested(true, &f.attrs);
-                if text.contains("no_mangle") || text.contains("export_name") {
-                    LinkerSymbols {
-                        names: &mut self.report.upstream_symbols,
-                        disabled: false,
-                    }
-                    .visit_file(&f);
+                LinkerSymbols {
+                    report: &mut self.report,
+                    macros: &mut self.macros,
+                    prefix: &format!("{}_", self.safe),
+                    disabled: false,
                 }
+                .visit_file(&f);
                 self.walk_items(&f.items, module, scope, dir, path.parent().unwrap_or(dir));
                 Some(scope)
             }
@@ -2024,22 +2192,36 @@ fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
 
 /// `#[no_mangle]`, `#[unsafe(no_mangle)]`, or `#[export_name = ".."]` (edition 2024 form included).
 fn exported_symbol(attrs: &[syn::Attribute], ident: &str) -> Option<String> {
-    linker_names(attrs, ident, false).into_iter().next()
+    linker_names(attrs, ident, false).ok()?.into_iter().next()
 }
 
 // Reserve all possible names, but only advertise a direct C export if the
 // attribute that supplies its linker name is definitely enabled.
-fn linker_names(attrs: &[syn::Attribute], ident: &str, include_conditional: bool) -> Vec<String> {
-    fn collect(meta: &syn::Meta, ident: &str, include_conditional: bool, names: &mut Vec<String>) {
+fn linker_names(
+    attrs: &[syn::Attribute],
+    ident: &str,
+    include_conditional: bool,
+) -> Result<Vec<String>, String> {
+    fn collect(
+        meta: &syn::Meta,
+        ident: &str,
+        include_conditional: bool,
+        names: &mut Vec<String>,
+    ) -> Result<(), String> {
         if meta.path().is_ident("no_mangle") {
             names.push(ident.to_owned());
         } else if meta.path().is_ident("export_name") {
+            if let syn::Meta::NameValue(value) = meta
+                && let syn::Expr::Macro(expr) = &value.value
+            {
+                return Err(tokens(&expr.mac.path));
+            }
             names.extend(path_attr_value(meta));
         } else if let syn::Meta::List(list) = meta {
             if list.path.is_ident("unsafe")
                 && let Ok(inner) = list.parse_args::<syn::Meta>()
             {
-                collect(&inner, ident, include_conditional, names);
+                collect(&inner, ident, include_conditional, names)?;
             }
             if list.path.is_ident("cfg_attr")
                 && let Ok(args) = list.parse_args_with(
@@ -2051,16 +2233,17 @@ fn linker_names(attrs: &[syn::Attribute], ident: &str, include_conditional: bool
                     .unwrap_or(include_conditional)
             {
                 for attr in args.iter().skip(1) {
-                    collect(attr, ident, include_conditional, names);
+                    collect(attr, ident, include_conditional, names)?;
                 }
             }
         }
+        Ok(())
     }
     let mut names = Vec::new();
     for attr in attrs {
-        collect(&attr.meta, ident, include_conditional, &mut names);
+        collect(&attr.meta, ident, include_conditional, &mut names)?;
     }
-    names
+    Ok(names)
 }
 
 fn path_attr_value(meta: &syn::Meta) -> Option<String> {
@@ -2823,6 +3006,53 @@ pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
             [
                 ("probe_api_f_3".into(), "probe::native".into()),
                 ("probe_api_f_6".into(), "probe::api::f".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn scanner_reserves_only_reachable_macro_linker_names_across_files() {
+        let report = scan_lib(
+            "probe",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"
+mod macros;
+use crate::data as store;
+macro_rules! forward { ($name:ident) => { store!($name); }; }
+forward!(r#probe_api_f);
+#[cfg(any())] store!(probe_api_keep);
+macro_rules! ordinary { ($name:ident) => { const $name: u8 = 0; }; }
+ordinary!(probe_api_keep);
+pub mod api {
+    pub fn f() -> u8 { crate::extra!("probe_api_f_2"); crate::probe_api_f }
+    pub fn keep() {}
+}
+"#,
+                ),
+                (
+                    "src/macros.rs",
+                    r#"
+#[macro_export]
+macro_rules! data { ($name:ident) => {
+    #[doc = "probe_api_keep"] #[unsafe(no_mangle)] pub static $name: u8 = 7;
+}; }
+#[macro_export]
+macro_rules! extra { ($name:literal) => { #[unsafe(export_name = $name)] fn probe_api_keep() {} }; }
+macro_rules! unused { () => { #[no_mangle] fn probe_api_keep() {} }; }
+#[cfg_attr(any(), unsafe(export_name = concat!("probe_", "api_keep")))]
+#[no_mangle] pub extern "C" fn native() {}
+"#,
+                ),
+            ],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("native".into(), "probe::macros::native".into()),
+                ("probe_api_f_3".into(), "probe::api::f".into()),
+                ("probe_api_keep".into(), "probe::api::keep".into()),
             ]
         );
     }

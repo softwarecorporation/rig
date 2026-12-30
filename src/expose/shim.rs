@@ -303,6 +303,11 @@ fn build_generic_surface(
     let mut wraps: Vec<ExportFn> = Vec::new();
     if let Some(src) = locate_or_fetch_sources(name, version, path_hint, cache, expected_checksum) {
         scan = scan_crate_sources(&src, name);
+        if let Some(mac) = &scan.unresolved_linker_macro {
+            bail!(
+                "cannot generate façade for {name}: cannot determine linker symbols emitted by `{mac}!`"
+            );
+        }
         const MAX_AUTO: usize = 256;
         wraps = scan
             .exports
@@ -1463,6 +1468,73 @@ mod tests {
                 build_generic_surface("rig", "1.0.0", Some(root), root, "rig_ffi", root, None)
                     .unwrap_err();
             assert!(err.to_string().contains(symbol), "{err}");
+        }
+    }
+
+    #[test]
+    fn auto_wrap_reserves_macro_linker_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'probe'\nversion = '1.0.0'\nedition = '2021'\n",
+        )
+        .unwrap();
+        let build = |source: &str| {
+            std::fs::write(root.join("src/lib.rs"), source).unwrap();
+            build_generic_surface("probe", "1.0.0", Some(root), root, "probe_ffi", root, None)
+        };
+        let (lib, header, _, _) = build(
+            r#"
+macro_rules! data { ($name:ident) => { #[no_mangle] pub static $name: u8 = 7; }; }
+data!(probe_api_f);
+pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
+"#,
+        )
+        .unwrap();
+        assert!(!lib.contains("fn probe_api_f("));
+        assert!(lib.contains("fn probe_api_f_2() -> u8"));
+        assert!(lib.contains("probe::api::f()"));
+        assert!(header.contains("uint8_t probe_api_f_2(void);"));
+
+        for (reason, source) in [
+            (
+                "reserved symbol `probe_version`",
+                r#"
+macro_rules! marker { () => { #[no_mangle] pub static probe_version: u8 = 7; }; }
+marker!();
+"#,
+            ),
+            (
+                "linker symbols emitted by `data!`",
+                r#"
+macro_rules! data { ($end:literal) => {
+    #[export_name = concat!("probe_", $end)] pub static DATA: u8 = 7;
+}; }
+data!("api_f");
+pub mod api { pub fn f() -> u8 { crate::DATA } }
+"#,
+            ),
+            (
+                "linker symbols emitted by `relay!`",
+                r#"
+macro_rules! data { ($name:ident) => { #[no_mangle] pub static $name: u8 = 7; }; }
+macro_rules! relay { ($mac:ident, $name:ident) => { $mac!($name); }; }
+relay!(data, probe_api_f);
+pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
+"#,
+            ),
+            (
+                "linker symbols emitted by `concat!`",
+                r#"
+#[unsafe(export_name = concat!("probe_", "api_f"))] static DATA: u8 = 7;
+pub mod api { pub fn f() -> u8 { crate::DATA } }
+"#,
+            ),
+        ] {
+            let err = build(source).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
         }
     }
 
