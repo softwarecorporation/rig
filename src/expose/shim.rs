@@ -1498,7 +1498,66 @@ pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
         assert!(lib.contains("probe::api::f()"));
         assert!(header.contains("uint8_t probe_api_f_2(void);"));
 
+        for source in [
+            r#"
+macro_rules! make { () => { #[cfg(any())] #[no_mangle] static probe_version: u8 = 0; }; }
+make!();
+pub fn keep() {}
+"#,
+            r#"
+mod unused { macro_rules! make { () => { #[no_mangle] static probe_version: u8 = 0; }; } }
+macro_rules! make { () => {} }
+make!();
+pub fn keep() {}
+"#,
+        ] {
+            let (lib, header, _, _) = build(source).unwrap();
+            assert!(lib.contains("probe::keep()"));
+            assert!(header.contains("void probe_keep(void);"));
+        }
+
+        let (lib, header, _, _) = build(
+            r#"
+macro_rules! ordinary { ($name:ident) => { const $name: &str = stringify!($name); }; }
+ordinary!(probe_value);
+pub fn read() -> usize { probe_value.len() }
+"#,
+        )
+        .unwrap();
+        assert!(lib.contains("probe::read()"));
+        assert!(header.contains("size_t probe_read(void);"));
+
+        let (lib, header, _, _) = build(
+            r#"
+macro_rules! make { () => {
+    #[no_mangle] fn probe_keep() { assert!(true); println!("ok"); }
+}; }
+make!();
+pub fn keep() {}
+"#,
+        )
+        .unwrap();
+        assert!(lib.contains("probe::keep()"));
+        assert!(header.contains("void probe_keep_2(void);"));
+
         for (reason, source) in [
+            (
+                "reserved symbol `probe_version`",
+                r#"
+macro_rules! make { () => { #[cfg(feature = "extra")] #[no_mangle] static probe_version: u8 = 0; }; }
+make!();
+pub fn keep() {}
+"#,
+            ),
+            (
+                "reserved symbol `probe_version`",
+                r#"
+mod active { macro_rules! make { () => { #[no_mangle] static probe_version: u8 = 0; }; } make!(); }
+macro_rules! make { () => {} }
+make!();
+pub fn keep() {}
+"#,
+            ),
             (
                 "reserved symbol `probe_version`",
                 r#"

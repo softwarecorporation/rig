@@ -14,9 +14,11 @@
 //! `usize` len). Niches: `Option<*T>` / `Option<NonNull<_>>` / `NonNull` / `NonZero*`.
 //! `extern "C-unwind"` ≈ `extern "C"`. Frontiers: `docs/AUTOWRAP.md`.
 
+use proc_macro2::{Group, TokenStream, TokenTree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::ext::IdentExt;
+use syn::parse::Parser;
 use syn::visit::{self, Visit};
 
 /// Canonical FFI type used across façade + host binders.
@@ -689,11 +691,12 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         return scan.report;
     };
     scan.walk_file(&lib, &[], Scope::Public, lib.parent().unwrap_or(crate_root));
-    scan.macros.reserve(&mut scan.report);
+    scan.resolve_imports();
+    scan.macros
+        .reserve(&scan.uses, &format!("{}_", scan.safe), &mut scan.report);
     if scan.report.unresolved_linker_macro.is_some() {
         return scan.report;
     }
-    scan.resolve_imports();
 
     // Two distinct values reaching the same glob name make that Rust path
     // ambiguous. A suffixed C symbol cannot fix an ambiguous Rust callee.
@@ -930,6 +933,98 @@ struct SynScan {
     active: BTreeSet<PathBuf>,
 }
 
+fn macro_bang(token: Option<&TokenTree>) -> bool {
+    matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == '!' && p.spacing() == proc_macro2::Spacing::Alone)
+}
+
+// For a simple arm, substitute scalar captures so the normal syn visitor can
+// distinguish definitions, cfg scopes and calls in expression position. Leave
+// callbacks, repetitions and other opaque output to the conservative scan.
+fn macro_output(rules: TokenStream, args: TokenStream) -> Option<TokenStream> {
+    fn substitute(
+        body: TokenStream,
+        captures: &BTreeMap<String, TokenTree>,
+    ) -> Option<TokenStream> {
+        let mut output = TokenStream::new();
+        let mut tokens = body.into_iter().peekable();
+        while let Some(token) = tokens.next() {
+            let replacement = match token {
+                TokenTree::Punct(p) if p.as_char() == '$' => {
+                    let TokenTree::Ident(name) = tokens.next()? else {
+                        return None;
+                    };
+                    if name == "crate" {
+                        TokenTree::Ident(name)
+                    } else if macro_bang(tokens.peek()) {
+                        return None;
+                    } else {
+                        captures.get(&name.to_string())?.clone()
+                    }
+                }
+                TokenTree::Group(g) => {
+                    Group::new(g.delimiter(), substitute(g.stream(), captures)?).into()
+                }
+                other => other,
+            };
+            output.extend([replacement]);
+        }
+        Some(output)
+    }
+
+    let arms = |input: syn::parse::ParseStream| {
+        syn::punctuated::Punctuated::<_, syn::Token![;]>::parse_terminated_with(input, |arm| {
+            let pattern: Group = arm.parse()?;
+            arm.parse::<syn::Token![=>]>()?;
+            let body: Group = arm.parse()?;
+            Ok((pattern.stream(), body.stream()))
+        })
+    };
+    let arms = arms.parse2(rules).ok()?;
+    let single = arms.len() == 1;
+    'arm: for (pattern, body) in arms {
+        let mut pattern = pattern.into_iter();
+        let mut actual = args.clone().into_iter();
+        let mut captures = BTreeMap::new();
+        while let Some(token) = pattern.next() {
+            if matches!(&token, TokenTree::Punct(p) if p.as_char() == '$') {
+                let (TokenTree::Ident(name), TokenTree::Punct(colon), TokenTree::Ident(kind)) =
+                    (pattern.next()?, pattern.next()?, pattern.next()?)
+                else {
+                    return None;
+                };
+                if colon.as_char() != ':'
+                    || (!single && kind != "ident" && kind != "literal" && kind != "tt")
+                {
+                    return None;
+                }
+                let Some(arg) = actual.next() else {
+                    continue 'arm;
+                };
+                if !matches!(arg, TokenTree::Ident(_) | TokenTree::Literal(_)) {
+                    return None;
+                }
+                if (kind == "ident" && !matches!(arg, TokenTree::Ident(_)))
+                    || (kind == "literal" && syn::parse2::<syn::Lit>(arg.clone().into()).is_err())
+                {
+                    continue 'arm;
+                }
+                captures.insert(name.to_string(), arg);
+            } else if matches!(token, TokenTree::Group(_)) {
+                return None;
+            } else if actual
+                .next()
+                .is_none_or(|arg| arg.to_string() != token.to_string())
+            {
+                continue 'arm;
+            }
+        }
+        if actual.next().is_none() {
+            return substitute(body, &captures);
+        }
+    }
+    None
+}
+
 // Ordinary macro_rules! substitution can only copy identifiers and literals
 // from the rule or its arguments. Keep just possible façade names, not a
 // second Rust parser or an expansion of every repetition and matching arm.
@@ -938,30 +1033,30 @@ struct MacroTokens {
     identifiers: BTreeSet<String>,
     literals: BTreeSet<String>,
     calls: BTreeSet<String>,
-    item_call: bool,
     no_mangle: bool,
     export_name: bool,
     computed: bool,
 }
 
 impl MacroTokens {
-    fn collect(&mut self, tokens: proc_macro2::TokenStream, prefix: &str) {
-        use proc_macro2::{Delimiter, Spacing, TokenTree};
+    fn collect(&mut self, tokens: TokenStream, prefix: &str) {
+        use proc_macro2::Delimiter;
+        let mut dollar = false;
         let mut groups = vec![tokens.into_iter().peekable()];
         while let Some(tokens) = groups.last_mut() {
             let Some(token) = tokens.next() else {
                 groups.pop();
                 continue;
             };
+            let capture = dollar;
+            dollar = matches!(&token, TokenTree::Punct(p) if p.as_char() == '$');
             let (name, candidates) = match token {
                 TokenTree::Ident(id) => {
                     let name = id.unraw().to_string();
                     self.no_mangle |= name == "no_mangle";
                     self.export_name |= name == "export_name";
-                    if let Some(TokenTree::Punct(p)) = tokens.peek()
-                        && p.as_char() == '!'
-                        && p.spacing() == Spacing::Alone
-                    {
+                    if macro_bang(tokens.peek()) {
+                        self.computed |= capture;
                         self.calls.insert(name.clone());
                     }
                     (name, &mut self.identifiers)
@@ -988,59 +1083,219 @@ impl MacroTokens {
     }
 }
 
+struct MacroRule {
+    name: String,
+    body: TokenStream,
+    previous: Option<usize>,
+}
+
+#[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct MacroScope {
+    last: Option<usize>,
+    conditional: BTreeSet<usize>,
+    // (local name, target path, conditional), innermost last.
+    block_imports: Vec<(String, Vec<String>, bool)>,
+}
+
+struct MacroCall {
+    path: Vec<String>,
+    args: TokenStream,
+    item: bool,
+    scope: MacroScope,
+    module: Vec<String>,
+}
+
 #[derive(Default)]
 struct MacroLinkage {
-    rules: BTreeMap<String, MacroTokens>,
-    invocations: BTreeMap<String, MacroTokens>,
+    // A call sees the textual bindings at its location, not later definitions
+    // or those in a sibling block. Path-based exports can resolve later.
+    scope: MacroScope,
+    rules: Vec<MacroRule>,
+    exported: BTreeMap<Vec<String>, BTreeSet<usize>>,
+    modules: ModuleIndex,
+    invocations: Vec<MacroCall>,
 }
 
 impl MacroLinkage {
-    // Resolve after walking all files: a call can precede a definition in a
-    // different module. Union same-named rules and follow forwarding macros
-    // once per name, without treating unused definitions as actual exports.
-    fn reserve(&self, report: &mut ScanReport) {
-        for (name, args) in &self.invocations {
-            let mut pending = vec![args];
-            let mut seen = BTreeSet::new();
-            let mut reachable = Vec::new();
-            let mut computed = false;
-            while let Some(tokens) = pending.pop() {
-                reachable.push(tokens);
-                computed |= tokens.computed;
-                for callee in &tokens.calls {
-                    if !seen.insert(callee) {
-                        continue;
-                    }
-                    if let Some(body) = self.rules.get(callee) {
-                        pending.push(body);
-                    } else {
-                        computed = true;
+    fn resolve(&self, scope: &MacroScope, module: &[String], path: &[String]) -> Vec<usize> {
+        let mut found = Vec::new();
+        if let [name] = path {
+            let mut current = scope.last;
+            while let Some(id) = current {
+                let rule = &self.rules[id];
+                if rule.name == *name {
+                    found.push(id);
+                    if !scope.conditional.contains(&id) {
+                        return found;
                     }
                 }
+                current = rule.previous;
             }
-            let no_mangle = reachable.iter().any(|t| t.no_mangle);
-            let export_name = reachable.iter().any(|t| t.export_name);
-            // An opaque item generator can receive the façade name directly,
-            // even if its linker attribute is hidden behind a callback.
-            let named_item =
-                args.item_call && (!args.identifiers.is_empty() || !args.literals.is_empty());
-            if computed && (no_mangle || export_name || named_item) {
-                report.unresolved_linker_macro = Some(name.clone());
-                return;
-            }
-            for tokens in reachable {
-                if no_mangle {
-                    report
-                        .upstream_symbols
-                        .extend(tokens.identifiers.iter().cloned());
-                }
-                if export_name {
-                    report
-                        .upstream_symbols
-                        .extend(tokens.literals.iter().cloned());
+            for (alias, target, conditional) in scope.block_imports.iter().rev() {
+                if alias == name {
+                    self.resolve_path(module, target, &mut found);
+                    if !conditional {
+                        return found;
+                    }
                 }
             }
         }
+        self.resolve_path(module, path, &mut found);
+        found
+    }
+
+    fn resolve_path(&self, module: &[String], path: &[String], found: &mut Vec<usize>) {
+        if self.exported.is_empty() {
+            return;
+        }
+        let mut key = path_key(module);
+        for segment in path {
+            match segment.as_str() {
+                "crate" => key.clear(),
+                "self" => {}
+                "super" => {
+                    key.pop();
+                }
+                _ => key.push(segment.clone()),
+            }
+        }
+        if let Some((leaf, parent)) = key.split_last() {
+            for path in self.modules.resolve(parent, module).into_keys() {
+                if let Some(ids) = self.exported.get(&child_path(&path, leaf)) {
+                    found.extend(ids);
+                }
+            }
+        }
+    }
+
+    fn leave_module(&mut self, outer: MacroScope, attrs: &[syn::Attribute]) {
+        let imported = attrs.iter().any(|a| a.path().is_ident("macro_use"));
+        if !imported && !attrs.iter().any(|a| cfg_attr_has(&a.meta, "macro_use")) {
+            self.scope = outer;
+        } else if !imported || cfg_may_disable(attrs) {
+            // A conditional #[macro_use] need not shadow the previous binding.
+            let mut current = self.scope.last;
+            while let Some(id) = current
+                && current != outer.last
+            {
+                self.scope.conditional.insert(id);
+                current = self.rules[id].previous;
+            }
+        }
+    }
+
+    // Resolve after walking all files: a call can precede a definition in a
+    // different module. Follow imports only from actual path-based bindings.
+    fn resolve_imports(&mut self, uses: &[Reexport]) {
+        let mut pending: Vec<_> = self.exported.keys().cloned().collect();
+        while let Some(path) = pending.pop() {
+            let (name, parent) = path.split_last().unwrap();
+            for edge in uses.iter().filter(|u| !u.type_only) {
+                let alias = match &edge.alias {
+                    Some(alias) if edge.source == path => alias,
+                    None if edge.source == parent => name,
+                    _ => continue,
+                };
+                let dest = binding_key(&edge.module, alias);
+                let ids = self.exported[&path].clone();
+                let target = self.exported.entry(dest.clone()).or_default();
+                let old = target.len();
+                target.extend(ids);
+                if target.len() != old {
+                    pending.push(dest);
+                }
+            }
+        }
+    }
+
+    fn reserve(&mut self, uses: &[Reexport], prefix: &str, report: &mut ScanReport) {
+        if report.unresolved_linker_macro.is_some() {
+            return;
+        }
+        self.resolve_imports(uses);
+        for root in std::mem::take(&mut self.invocations) {
+            let name = root.path.last().unwrap().clone();
+            self.invocations.push(root);
+            let mut seen = BTreeSet::new();
+            while let Some(call) = self.invocations.pop() {
+                let ids = self.resolve(&call.scope, &call.module, &call.path);
+                if ids.is_empty() && !self.reserve_opaque(&call, None, prefix, report) {
+                    report.unresolved_linker_macro = Some(name);
+                    return;
+                }
+                for id in ids {
+                    if !seen.insert((
+                        id,
+                        call.scope.clone(),
+                        call.module.clone(),
+                        call.item,
+                        call.args.to_string(),
+                    )) {
+                        continue;
+                    }
+                    self.scope = call.scope.clone();
+                    // Recursive forwarding can change the module or introduce
+                    // fresh bindings each time. Bound structural expansion too.
+                    let parsed = seen.len() <= 128
+                        && macro_output(self.rules[id].body.clone(), call.args.clone())
+                            .is_some_and(|body| {
+                                LinkerSymbols {
+                                    report,
+                                    macros: self,
+                                    module: call.module.clone(),
+                                    disabled: false,
+                                }
+                                .visit_output(body, call.item)
+                            });
+                    if report.unresolved_linker_macro.is_some()
+                        || (!parsed && !self.reserve_opaque(&call, Some(id), prefix, report))
+                    {
+                        report.unresolved_linker_macro = Some(name);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn reserve_opaque(
+        &self,
+        call: &MacroCall,
+        rule: Option<usize>,
+        prefix: &str,
+        report: &mut ScanReport,
+    ) -> bool {
+        let mut tokens = MacroTokens::default();
+        tokens.collect(call.args.clone(), prefix);
+        // An opaque item generator can receive the façade name directly,
+        // even if its linker attribute is hidden behind a callback.
+        let named_item =
+            call.item && (!tokens.identifiers.is_empty() || !tokens.literals.is_empty());
+        tokens.computed |= rule.is_none();
+        let mut seen = BTreeSet::new();
+        if let Some(id) = rule {
+            seen.insert(id);
+            tokens.collect(self.rules[id].body.clone(), prefix);
+        }
+        while let Some(callee) = tokens.calls.pop_first() {
+            let ids = self.resolve(&call.scope, &call.module, &[callee]);
+            tokens.computed |= ids.is_empty();
+            for id in ids {
+                if seen.insert(id) {
+                    tokens.collect(self.rules[id].body.clone(), prefix);
+                }
+            }
+        }
+        if tokens.computed && (tokens.no_mangle || tokens.export_name || named_item) {
+            return false;
+        }
+        if tokens.no_mangle {
+            report.upstream_symbols.extend(tokens.identifiers);
+        }
+        if tokens.export_name {
+            report.upstream_symbols.extend(tokens.literals);
+        }
+        true
     }
 }
 
@@ -1049,11 +1304,28 @@ impl MacroLinkage {
 struct LinkerSymbols<'a> {
     report: &'a mut ScanReport,
     macros: &'a mut MacroLinkage,
-    prefix: &'a str,
+    module: Vec<String>,
     disabled: bool,
 }
 
 impl LinkerSymbols<'_> {
+    fn visit_output(&mut self, body: TokenStream, item: bool) -> bool {
+        if item {
+            let Ok(file) = syn::parse2::<syn::File>(body) else {
+                return false;
+            };
+            self.visit_file(&file);
+        } else {
+            let Ok(stmts) = syn::Block::parse_within.parse2(body) else {
+                return false;
+            };
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+        }
+        true
+    }
+
     fn record(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
         if !self.disabled && !attrs.is_empty() {
             match linker_names(attrs, &ident.unraw().to_string(), true) {
@@ -1064,14 +1336,19 @@ impl LinkerSymbols<'_> {
     }
 
     fn invocation(&mut self, mac: &syn::Macro, item: bool) {
-        if !self.disabled
-            && let Some(segment) = mac.path.segments.last()
-        {
-            let name = segment.ident.unraw().to_string();
-            let args = self.macros.invocations.entry(name.clone()).or_default();
-            args.calls.insert(name);
-            args.item_call |= item;
-            args.collect(mac.tokens.clone(), self.prefix);
+        if !self.disabled {
+            self.macros.invocations.push(MacroCall {
+                path: mac
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.unraw().to_string())
+                    .collect(),
+                args: mac.tokens.clone(),
+                item,
+                scope: self.macros.scope.clone(),
+                module: self.module.clone(),
+            });
         }
     }
 }
@@ -1110,11 +1387,28 @@ impl Visit<'_> for LinkerSymbols<'_> {
             return;
         }
         if let Some(ident) = &item.ident {
-            self.macros
-                .rules
-                .entry(ident.unraw().to_string())
-                .or_default()
-                .collect(item.mac.tokens.clone(), self.prefix);
+            let name = ident.unraw().to_string();
+            let id = self.macros.rules.len();
+            if item
+                .attrs
+                .iter()
+                .any(|a| a.path().is_ident("macro_export") || cfg_attr_has(&a.meta, "macro_export"))
+            {
+                self.macros
+                    .exported
+                    .entry(vec![name.clone()])
+                    .or_default()
+                    .insert(id);
+            }
+            self.macros.rules.push(MacroRule {
+                name,
+                body: item.mac.tokens.clone(),
+                previous: self.macros.scope.last,
+            });
+            self.macros.scope.last = Some(id);
+            if cfg_may_disable(&item.attrs) {
+                self.macros.scope.conditional.insert(id);
+            }
         } else {
             self.invocation(&item.mac, true);
         }
@@ -1124,15 +1418,34 @@ impl Visit<'_> for LinkerSymbols<'_> {
         self.invocation(mac, false);
     }
 
-    fn visit_use_rename(&mut self, rename: &syn::UseRename) {
-        if !self.disabled {
-            self.macros
-                .rules
-                .entry(rename.rename.unraw().to_string())
-                .or_default()
-                .calls
-                .insert(rename.ident.unraw().to_string());
+    fn visit_block(&mut self, block: &syn::Block) {
+        let outer = self.macros.scope.clone();
+        // Unlike textual rules, a block import is visible before its statement.
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(syn::Item::Use(item)) = stmt
+                && !cfg_disabled(&item.attrs)
+            {
+                SynScan::for_each_use(&item.tree, Vec::new(), &mut |path, alias, type_only| {
+                    if !type_only && let Some(name) = alias {
+                        self.macros.scope.block_imports.push((
+                            plain_ident(&name).to_owned(),
+                            path_key(&path),
+                            cfg_may_disable(&item.attrs),
+                        ));
+                    }
+                });
+            }
         }
+        visit::visit_block(self, block);
+        self.macros.scope = outer;
+    }
+
+    fn visit_item_mod(&mut self, item: &syn::ItemMod) {
+        let outer = self.macros.scope.clone();
+        self.module.push(item.ident.unraw().to_string());
+        visit::visit_item_mod(self, item);
+        self.module.pop();
+        self.macros.leave_module(outer, &item.attrs);
     }
 
     fn visit_item_fn(&mut self, f: &syn::ItemFn) {
@@ -1227,13 +1540,6 @@ impl SynScan {
         let result = match syn::parse_file(&text) {
             Ok(f) if !cfg_disabled(&f.attrs) => {
                 let scope = scope.nested(true, &f.attrs);
-                LinkerSymbols {
-                    report: &mut self.report,
-                    macros: &mut self.macros,
-                    prefix: &format!("{}_", self.safe),
-                    disabled: false,
-                }
-                .visit_file(&f);
                 self.walk_items(&f.items, module, scope, dir, path.parent().unwrap_or(dir));
                 Some(scope)
             }
@@ -1334,6 +1640,17 @@ impl SynScan {
         let depth = |vis: &syn::Visibility| visibility_depth(vis, module.len());
         let restriction = |vis: &syn::Visibility| (!is_public(vis)).then(|| depth(vis));
         for item in items {
+            // Visit declarations in source order, including out-of-line modules.
+            let conditional_path = matches!(item, syn::Item::Mod(m) if m.attrs.iter().any(|a| cfg_attr_has(&a.meta, "path")));
+            if !matches!(item, syn::Item::Mod(_)) || conditional_path {
+                LinkerSymbols {
+                    report: &mut self.report,
+                    macros: &mut self.macros,
+                    module: module.to_vec(),
+                    disabled: false,
+                }
+                .visit_item(item);
+            }
             let ty = match item {
                 syn::Item::Struct(s) => Some((&s.ident, &s.vis, &s.attrs)),
                 syn::Item::Type(t) => Some((&t.ident, &t.vis, &t.attrs)),
@@ -1356,7 +1673,9 @@ impl SynScan {
             }
             match item {
                 syn::Item::Use(u) if !cfg_disabled(&u.attrs) => {
-                    self.collect_use_tree(&u.tree, module, Vec::new(), u, !definite(&u.attrs));
+                    Self::for_each_use(&u.tree, Vec::new(), &mut |path, alias, type_only| {
+                        self.collect_use(path, alias, type_only, module, u, !definite(&u.attrs));
+                    });
                 }
                 syn::Item::Macro(m) if m.ident.is_none() && !cfg_disabled(&m.attrs) => {
                     // An invocation, unlike a macro_rules! definition, can add
@@ -1392,7 +1711,7 @@ impl SynScan {
                     // A conditional private field may disappear and expose the constructor.
                     let mut constructor_depth = depth(&s.vis);
                     for field in &s.fields {
-                        if !field_may_be_absent(&field.attrs) {
+                        if !cfg_may_disable(&field.attrs) {
                             constructor_depth = constructor_depth.max(depth(&field.vis));
                         }
                     }
@@ -1468,7 +1787,7 @@ impl SynScan {
                     if cfg_disabled(&m.attrs) {
                         continue;
                     }
-                    if m.attrs.iter().any(|a| cfg_attr_has(&a.meta, "path")) {
+                    if conditional_path {
                         self.bind_type(
                             module,
                             &m.ident,
@@ -1483,6 +1802,7 @@ impl SynScan {
                     let child = child_path(module, m.ident.to_string());
                     let child_scope = scope.nested(is_public(&m.vis), &m.attrs);
                     let child_dir = dir.join(&name);
+                    let outer = self.macros.scope.clone();
                     let effective = if let Some((_, items)) = &m.content {
                         let inline = path_attr(&m.attrs).map_or(child_dir, |p| dir.join(p));
                         self.walk_items(items, &child, child_scope, &inline, &inline);
@@ -1504,6 +1824,7 @@ impl SynScan {
                     } else {
                         None
                     };
+                    self.macros.leave_module(outer, &m.attrs);
                     if let Some(effective) = effective {
                         self.bind_type(
                             module,
@@ -1519,23 +1840,20 @@ impl SynScan {
         }
     }
 
-    fn collect_use_tree(
-        &mut self,
+    fn for_each_use(
         tree: &syn::UseTree,
-        module: &[String],
         mut prefix: Vec<String>,
-        item: &syn::ItemUse,
-        conditional: bool,
+        visit: &mut impl FnMut(Vec<String>, Option<String>, bool),
     ) {
         let (alias, type_only) = match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
-                self.collect_use_tree(&p.tree, module, prefix, item, conditional);
+                Self::for_each_use(&p.tree, prefix, visit);
                 return;
             }
             syn::UseTree::Group(g) => {
                 for t in &g.items {
-                    self.collect_use_tree(t, module, prefix.clone(), item, conditional);
+                    Self::for_each_use(t, prefix.clone(), visit);
                 }
                 return;
             }
@@ -1562,6 +1880,18 @@ impl SynScan {
             }
             syn::UseTree::Glob(_) => (None, false),
         };
+        visit(prefix, alias, type_only);
+    }
+
+    fn collect_use(
+        &mut self,
+        prefix: Vec<String>,
+        alias: Option<String>,
+        type_only: bool,
+        module: &[String],
+        item: &syn::ItemUse,
+        conditional: bool,
+    ) {
         let restricted_to =
             (!is_public(&item.vis)).then(|| visibility_depth(&item.vis, module.len()));
         if type_only && let Some(name) = &alias {
@@ -1571,6 +1901,24 @@ impl SynScan {
                 !conditional,
                 restricted_to.unwrap_or(0),
             );
+        }
+        // `pub(crate) use local as alias` turns a textual macro into a
+        // path-based binding. Capture the definition visible at the use.
+        if !type_only
+            && item.leading_colon.is_none()
+            && prefix.len() == 1
+            && let Some(name) = &alias
+        {
+            let ids = self
+                .macros
+                .resolve(&self.macros.scope, module, &path_key(&prefix));
+            if !ids.is_empty() {
+                self.macros
+                    .exported
+                    .entry(binding_key(module, name))
+                    .or_default()
+                    .extend(ids);
+            }
         }
         let import = |source| Reexport {
             source,
@@ -1650,7 +1998,7 @@ impl SynScan {
 
         // Resolve all sources against the same declarations, independent of
         // source order. Unknown imports may bind either or both namespaces.
-        let sources = self.import_sources();
+        let (_, sources) = self.import_sources();
         let glob_targets: BTreeSet<_> = self
             .uses
             .iter()
@@ -1697,7 +2045,8 @@ impl SynScan {
 
         // Recheck prefixes with the named shadows in place, including private
         // imports used by public edges. Count each declaration only once in aliases.
-        let sources = self.import_sources();
+        let (modules, sources) = self.import_sources();
+        self.macros.modules = modules;
         for (edge, paths) in std::mem::take(&mut self.uses).into_iter().zip(sources) {
             if paths.is_empty() {
                 self.bind_unresolved(&edge);
@@ -1714,7 +2063,7 @@ impl SynScan {
 
     // Only real module paths can supply children. Resolve indirect globs
     // against those paths, not arbitrary permutations of other globs.
-    fn import_sources(&self) -> Vec<ImportPaths> {
+    fn import_sources(&self) -> (ModuleIndex, Vec<ImportPaths>) {
         let mut modules = ModuleIndex::default();
         for ty in &self.declared_types {
             if ty.kind != TypeKind::Other
@@ -1763,7 +2112,8 @@ impl SynScan {
                 break;
             }
         }
-        self.uses
+        let sources = self
+            .uses
             .iter()
             .map(|edge| {
                 if let (Some(_), Some((leaf, parent))) = (&edge.alias, edge.source.split_last()) {
@@ -1776,7 +2126,8 @@ impl SynScan {
                     modules.resolve(&edge.source, &edge.module)
                 }
             })
-            .collect()
+            .collect();
+        (modules, sources)
     }
 
     // Follow a single leaf backwards through already resolved module prefixes.
@@ -2099,7 +2450,7 @@ fn has_cfg(attrs: &[syn::Attribute]) -> bool {
         .any(|a| a.path().is_ident("cfg") || cfg_attr_has(&a.meta, "cfg"))
 }
 
-fn field_may_be_absent(attrs: &[syn::Attribute]) -> bool {
+fn cfg_may_disable(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if attr.path().is_ident("cfg") {
             attr.parse_args::<syn::Meta>()
@@ -2177,9 +2528,11 @@ fn cfg_attr_has(meta: &syn::Meta, name: &str) -> bool {
                 syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
             )
             .map_or(true, |args| {
-                args.iter()
-                    .skip(1)
-                    .any(|arg| arg.path().is_ident(name) || cfg_attr_has(arg, name))
+                args.first().and_then(cfg_constant) != Some(false)
+                    && args
+                        .iter()
+                        .skip(1)
+                        .any(|arg| arg.path().is_ident(name) || cfg_attr_has(arg, name))
             })
 }
 
@@ -3053,6 +3406,63 @@ macro_rules! unused { () => { #[no_mangle] fn probe_api_keep() {} }; }
                 ("native".into(), "probe::macros::native".into()),
                 ("probe_api_f_3".into(), "probe::api::f".into()),
                 ("probe_api_keep".into(), "probe::api::keep".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn scanner_resolves_macro_bindings_at_the_call_site() {
+        let report = scan_lib(
+            "probe",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"
+macro_rules! make { () => {
+    #[cfg_attr(all(), cfg(any()))] #[no_mangle] static probe_keep: u8 = 0;
+    #[no_mangle] static probe_f: u8 = 1;
+}; }
+mod child;
+macro_rules! make { () => {} }
+#[cfg_attr(any(), macro_use)]
+mod unused { macro_rules! make { () => { #[no_mangle] fn probe_keep() {} }; } }
+make!();
+macro_rules! inherited { () => { #[no_mangle] fn probe_keep() {} }; }
+#[cfg(feature = "extra")] #[macro_use]
+mod conditional { macro_rules! inherited { () => {} } inherited!(); }
+mod local {
+    macro_rules! make { ($symbol:literal) => { #[export_name = $symbol] fn hidden() {} }; }
+    pub(crate) use make as emit;
+}
+use local as imported;
+imported::emit!("probe_g");
+macro_rules! describe {
+    () => { #[no_mangle] fn probe_keep() {} };
+    ($name:ident) => { const $name: &str = stringify!($name); };
+}
+describe!(probe_value);
+macro_rules! possible { () => { #[no_mangle] fn probe_h() {} }; }
+#[cfg(feature = "extra")] macro_rules! possible { () => {} }
+possible!();
+pub fn f() {} pub fn g() {} pub fn h() {}
+pub fn i() { inner!("probe_i"); use crate::local::emit as inner; }
+pub fn keep() {
+    { macro_rules! make { () => { #[no_mangle] fn probe_keep() {} }; } }
+    make!();
+}
+"#,
+                ),
+                ("src/child.rs", "make!();"),
+            ],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_f_2".into(), "probe::f".into()),
+                ("probe_g_2".into(), "probe::g".into()),
+                ("probe_h_2".into(), "probe::h".into()),
+                ("probe_i_2".into(), "probe::i".into()),
+                ("probe_keep".into(), "probe::keep".into()),
             ]
         );
     }
