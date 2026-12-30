@@ -1092,7 +1092,8 @@ struct MacroRule {
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct MacroScope {
     last: Option<usize>,
-    conditional: BTreeSet<usize>,
+    // Where lookup resumes if a rule or its entire importing module is absent.
+    fallbacks: BTreeMap<usize, Option<usize>>,
     // (local name, target path, conditional), innermost last.
     block_imports: Vec<(String, Vec<String>, bool)>,
 }
@@ -1125,11 +1126,13 @@ impl MacroLinkage {
                 let rule = &self.rules[id];
                 if rule.name == *name {
                     found.push(id);
-                    if !scope.conditional.contains(&id) {
+                    let Some(&fallback) = scope.fallbacks.get(&id) else {
                         return found;
-                    }
+                    };
+                    current = fallback;
+                } else {
+                    current = rule.previous;
                 }
-                current = rule.previous;
             }
             for (alias, target, conditional) in scope.block_imports.iter().rev() {
                 if alias == name {
@@ -1174,13 +1177,19 @@ impl MacroLinkage {
             self.scope = outer;
         } else if !imported || cfg_may_disable(attrs) {
             // A conditional #[macro_use] need not shadow the previous binding.
-            let mut current = self.scope.last;
-            while let Some(id) = current
-                && current != outer.last
-            {
-                self.scope.conditional.insert(id);
-                current = self.rules[id].previous;
-            }
+            self.mark_conditional_since(outer.last);
+        }
+    }
+
+    fn mark_conditional_since(&mut self, outer: Option<usize>) {
+        let mut current = self.scope.last;
+        while let Some(id) = current
+            && current != outer
+        {
+            // If the module is absent, skip its shadowed definitions too.
+            // A rule with its own cfg can also fall back within the module.
+            self.scope.fallbacks.entry(id).or_insert(outer);
+            current = self.rules[id].previous;
         }
     }
 
@@ -1234,6 +1243,7 @@ impl MacroLinkage {
                         continue;
                     }
                     self.scope = call.scope.clone();
+                    let first_generated = self.rules.len();
                     // Recursive forwarding can change the module or introduce
                     // fresh bindings each time. Bound structural expansion too.
                     let parsed = seen.len() <= 128
@@ -1247,7 +1257,17 @@ impl MacroLinkage {
                                 }
                                 .visit_output(body, call.item)
                             });
-                    if report.unresolved_linker_macro.is_some()
+                    // Other calls already captured their scopes and imports. A
+                    // rule confined to a nested block is safe; an escaping rule
+                    // could change which linker symbols those calls emit.
+                    let generated_export = self.rules.len() > first_generated
+                        && self
+                            .exported
+                            .values()
+                            .any(|ids| ids.range(first_generated..).next().is_some());
+                    if self.scope.last != call.scope.last
+                        || generated_export
+                        || report.unresolved_linker_macro.is_some()
                         || (!parsed && !self.reserve_opaque(&call, Some(id), prefix, report))
                     {
                         report.unresolved_linker_macro = Some(name);
@@ -1400,14 +1420,15 @@ impl Visit<'_> for LinkerSymbols<'_> {
                     .or_default()
                     .insert(id);
             }
+            let previous = self.macros.scope.last;
             self.macros.rules.push(MacroRule {
                 name,
                 body: item.mac.tokens.clone(),
-                previous: self.macros.scope.last,
+                previous,
             });
             self.macros.scope.last = Some(id);
             if cfg_may_disable(&item.attrs) {
-                self.macros.scope.conditional.insert(id);
+                self.macros.scope.fallbacks.insert(id, previous);
             }
         } else {
             self.invocation(&item.mac, true);
@@ -1540,7 +1561,13 @@ impl SynScan {
         let result = match syn::parse_file(&text) {
             Ok(f) if !cfg_disabled(&f.attrs) => {
                 let scope = scope.nested(true, &f.attrs);
+                let outer = self.macros.scope.last;
                 self.walk_items(&f.items, module, scope, dir, path.parent().unwrap_or(dir));
+                // File-level cfg gates imported rules, not their textual
+                // precedence at calls inside the file when it is enabled.
+                if cfg_may_disable(&f.attrs) {
+                    self.macros.mark_conditional_since(outer);
+                }
                 Some(scope)
             }
             Ok(_) => None,
@@ -3408,6 +3435,98 @@ macro_rules! unused { () => { #[no_mangle] fn probe_api_keep() {} }; }
                 ("probe_api_keep".into(), "probe::api::keep".into()),
             ]
         );
+    }
+
+    #[test]
+    fn scanner_rejects_generated_rules_that_escape_the_invocation() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+macro_rules! define { () => {
+    macro_rules! emit { () => { #[no_mangle] pub static probe_f: u8 = 7; }; }
+}; }
+define!();
+emit!();
+pub fn f() -> u8 { unsafe { std::ptr::read_volatile(&probe_f) } }
+"#,
+            )],
+        );
+        assert_eq!(report.unresolved_linker_macro.as_deref(), Some("define"));
+        assert!(report.exports.is_empty());
+    }
+
+    #[test]
+    fn scanner_keeps_generated_block_rules_local() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+macro_rules! emit { () => { #[no_mangle] static probe_g: u8 = 1; }; }
+macro_rules! define { () => {
+    #[cfg(any())] macro_rules! emit { () => { #[no_mangle] fn probe_keep() {} }; }
+    fn helper() {
+        macro_rules! emit { () => { #[no_mangle] static probe_f: u8 = 2; }; }
+        emit!();
+    }
+}; }
+define!();
+emit!();
+pub fn f() { helper(); } pub fn g() {} pub fn keep() {}
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_f_2".into(), "probe::f".into()),
+                ("probe_g_2".into(), "probe::g".into()),
+                ("probe_keep".into(), "probe::keep".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn scanner_keeps_both_macro_use_bindings_when_the_file_is_conditional() {
+        let lib = r#"
+macro_rules! make { () => {
+    #[no_mangle] pub static probe_f: u8 = 7;
+    fn read() -> u8 { unsafe { std::ptr::read_volatile(&probe_f) } }
+}; }
+#[macro_use] mod alternatives;
+make!();
+pub fn f() -> u8 { read() } pub fn g() {} pub fn keep() {}
+"#;
+        let alternative = r#"
+macro_rules! make { () => { #[no_mangle] fn probe_keep() {} }; }
+macro_rules! make { () => {
+    #[no_mangle] pub static probe_g: u8 = 7;
+    fn read() -> u8 { probe_g }
+}; }
+"#;
+        for (cfg, f, g) in [
+            (r#"#![cfg(feature = "extra")]"#, "probe_f_2", "probe_g_2"),
+            ("#![cfg(any())]", "probe_f_2", "probe_g"),
+            ("#![cfg(all())]", "probe_f", "probe_g_2"),
+            ("", "probe_f", "probe_g_2"),
+        ] {
+            let file = format!("{cfg}\n{alternative}");
+            let report = scan_lib(
+                "probe",
+                &[("src/lib.rs", lib), ("src/alternatives.rs", &file)],
+            );
+            assert_eq!(
+                callees(&report),
+                [
+                    (f.into(), "probe::f".into()),
+                    (g.into(), "probe::g".into()),
+                    ("probe_keep".into(), "probe::keep".into()),
+                ],
+                "{cfg}"
+            );
+        }
     }
 
     #[test]
