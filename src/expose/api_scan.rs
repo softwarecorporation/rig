@@ -1389,19 +1389,28 @@ impl SynScan {
     fn resolve_imports(&mut self) {
         // A named module import shadows glob prefixes, but a function of the
         // same name does not. Follow chains of named aliases in either order.
+        // Private aliases also shadow glob leaves in their own namespace.
         loop {
             let mut changed = false;
             for edge in &self.uses {
-                if let Some(alias) = &edge.alias
-                    && let Some(&binding) = self.types.get(&edge.source)
-                    && visible_from(&edge.source, binding.depth, &edge.module)
-                {
-                    changed |= bind(
-                        &mut self.types,
-                        binding_key(&edge.module, alias),
-                        binding.definite && !edge.conditional,
-                        binding.depth.max(edge.restricted_to.unwrap_or(0)),
-                    );
+                let Some(alias) = &edge.alias else { continue };
+                for (namespace, bindings) in [
+                    (Namespace::Type, &mut self.types),
+                    (Namespace::Value, &mut self.values),
+                ] {
+                    if edge.type_only && namespace == Namespace::Value {
+                        continue;
+                    }
+                    if let Some(&binding) = bindings.get(&edge.source)
+                        && visible_from(&edge.source, binding.depth, &edge.module)
+                    {
+                        changed |= bind(
+                            bindings,
+                            binding_key(&edge.module, alias),
+                            binding.definite && !edge.conditional,
+                            binding.depth.max(edge.restricted_to.unwrap_or(0)),
+                        );
+                    }
                 }
             }
             if !changed {
@@ -1428,13 +1437,15 @@ impl SynScan {
             {
                 let mut ty = (sources[index].is_empty() && standard_type_import(edge, alias))
                     .then_some(true);
-                let mut value = None;
-                for (path, definite) in self.import_paths(index, &sources) {
+                for (path, definite) in self.import_paths(index, &sources, Namespace::Type) {
                     if let Some(binding) = self.types.get(&path)
                         && visible_from(&path, binding.depth, &edge.module)
                     {
                         *ty.get_or_insert(false) |= binding.definite && definite;
                     }
+                }
+                let mut value = None;
+                for (path, definite) in self.import_paths(index, &sources, Namespace::Value) {
                     // A named struct import only brings in its constructor if
                     // the importing module can see all of its fields.
                     if let Some(binding) = self.values.get(&path)
@@ -1553,7 +1564,12 @@ impl SynScan {
 
     // Follow a single leaf backwards through already resolved module prefixes.
     // An unconditional route supersedes any conditional route encountered earlier.
-    fn import_paths(&self, index: usize, sources: &[ImportPaths]) -> ImportPaths {
+    fn import_paths(
+        &self,
+        index: usize,
+        sources: &[ImportPaths],
+        namespace: Namespace,
+    ) -> ImportPaths {
         let importer = &self.uses[index].module;
         let mut todo: Vec<_> = sources[index].clone().into_iter().collect();
         let mut seen = BTreeMap::new();
@@ -1565,18 +1581,22 @@ impl SynScan {
             let Some((leaf, module)) = path.split_last() else {
                 continue;
             };
+            // A private item still shadows a glob locally, even when the
+            // downstream importer can only see the other namespace.
+            let bound = self.binding(module, leaf, namespace);
             for (edge, paths) in self.uses.iter().zip(sources) {
-                if edge.type_only
+                if (edge.type_only && namespace == Namespace::Value)
                     || !same_path(module, &edge.module)
                     || !visible_from(module, edge.restricted_to.unwrap_or(0), importer)
                 {
                     continue;
                 }
                 for (source, &known) in paths {
-                    let next = match &edge.alias {
-                        Some(alias) if plain_ident(alias) == leaf => source.clone(),
+                    let (next, known) = match &edge.alias {
+                        Some(alias) if plain_ident(alias) == leaf => (source.clone(), known),
                         Some(_) => continue,
-                        None => child_path(source, leaf),
+                        None if bound == Some(true) => continue,
+                        None => (child_path(source, leaf), known && bound.is_none()),
                     };
                     todo.push((next, definite && known && !edge.conditional));
                 }
@@ -2957,6 +2977,49 @@ pub use api::*;
     }
 
     #[test]
+    fn scanner_resolves_named_glob_exports_in_each_namespace() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls {
+    pub fn f(x: u32) -> u32 { x }
+    pub fn via_glob() {} pub fn named() {} pub fn conditional() {}
+}
+mod rivals {
+    pub fn f() {} pub fn conditional() {}
+    pub const via_glob: u8 = 0; pub const named: u8 = 0;
+}
+mod types { pub type via_glob = u8; }
+mod hidden { pub const other: u8 = 0; }
+mod api {
+    pub use crate::rivals::*;
+    pub type f = u8; fn f() {}
+    pub use crate::types::*; fn via_glob() {}
+    pub type named = u8; use crate::hidden::other as named;
+    pub type conditional = u8; #[cfg(feature = "extra")] fn conditional() {}
+}
+pub use calls::*;
+pub use api::f;
+pub use api::{via_glob, named, conditional};
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_f".into(), "probe::f".into()),
+                ("probe_via_glob".into(), "probe::via_glob".into()),
+                ("probe_named".into(), "probe::named".into()),
+            ]
+        );
+        assert_eq!(report.exports[0].params.len(), 1);
+        assert_eq!(report.exports[0].params[0].ty, FfiType::U32);
+        assert_eq!(report.exports[0].ret, FfiType::U32);
+    }
+
+    #[test]
     fn scanner_skips_ambiguous_globs_but_keeps_an_unambiguous_alias() {
         let report = scan_lib(
             "probe",
@@ -3563,6 +3626,8 @@ mod inner {{
             "use r#values::call as fmt;",
             "use renamed::call as fmt; use values as renamed;",
             "use forwarded::tag as fmt; mod forwarded { pub use crate::values::*; }",
+            "mod rival { pub type fmt = u8; pub const fmt: u8 = 0; }
+             mod api { pub use crate::rival::*; type fmt = u16; } use api::fmt;",
         ] {
             let src = format!(
                 "mod values {{ pub const tag: u8 = 0; pub fn call() {{}} }}
