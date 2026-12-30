@@ -683,6 +683,7 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         values: BTreeMap::new(),
         types: BTreeMap::new(),
         declared_types: Vec::new(),
+        expanded_type_uses: Vec::new(),
         unresolved_globs: BTreeMap::new(),
         macros: MacroLinkage {
             bare_imports,
@@ -866,6 +867,28 @@ struct DeclaredType {
     restricted_to: Option<usize>,
 }
 
+fn item_type(
+    item: &syn::Item,
+) -> Option<(&syn::Ident, &syn::Visibility, &[syn::Attribute], TypeKind)> {
+    match item {
+        syn::Item::Struct(s) => Some((&s.ident, &s.vis, &s.attrs, TypeKind::Other)),
+        syn::Item::Type(t) => Some((&t.ident, &t.vis, &t.attrs, TypeKind::Other)),
+        syn::Item::Trait(t) => Some((&t.ident, &t.vis, &t.attrs, TypeKind::Other)),
+        syn::Item::TraitAlias(t) => Some((&t.ident, &t.vis, &t.attrs, TypeKind::Other)),
+        syn::Item::Union(u) => Some((&u.ident, &u.vis, &u.attrs, TypeKind::Other)),
+        syn::Item::Enum(e) => Some((&e.ident, &e.vis, &e.attrs, TypeKind::Enum)),
+        syn::Item::Mod(m) => Some((&m.ident, &m.vis, &m.attrs, TypeKind::Module)),
+        _ => None,
+    }
+}
+
+// Expansions can invalidate a signature, but never supply a callable path.
+#[derive(Default)]
+struct ExpandedTypes {
+    declarations: Vec<DeclaredType>,
+    uses: Vec<Reexport>,
+}
+
 #[derive(Clone, Copy)]
 struct Binding {
     definite: bool,
@@ -965,6 +988,7 @@ struct SynScan {
     types: Bindings,
     // Restricted types can compete for a name, but only public modules expose descendants.
     declared_types: Vec<DeclaredType>,
+    expanded_type_uses: Vec<Reexport>,
     // How far each module's unresolved globs can be forwarded.
     // Item macros can also contribute unknown public names (depth zero).
     unresolved_globs: BTreeMap<Vec<String>, usize>,
@@ -1366,6 +1390,7 @@ impl MacroLinkage {
         types: &Bindings,
         prefix: &str,
         report: &mut ScanReport,
+        expanded: &mut ExpandedTypes,
     ) {
         if report.unresolved_linker_macro.is_some() {
             return;
@@ -1376,7 +1401,6 @@ impl MacroLinkage {
             !self.rules.is_empty() && uses.iter().any(|edge| edge.alias.is_none());
         self.resolve_imports(uses, sources, defer_globs);
         let mut generated = BTreeMap::new();
-        let mut generated_uses = Vec::new();
         let mut calls = Vec::new();
         let mut opaque_calls = Vec::new();
         let mut opaque_rules = Vec::new();
@@ -1419,9 +1443,7 @@ impl MacroLinkage {
                     // fresh bindings each time. Bound structural expansion too.
                     let parsed = seen.len() <= 128
                         && macro_output(self.rules[id].body.clone(), call.args.clone())
-                            .is_some_and(|body| {
-                                call.visit_output(body, self, report, Some(&mut generated_uses))
-                            });
+                            .is_some_and(|body| call.visit_output(body, self, report, expanded));
                     pending.extend(first_call..self.invocations.len());
                     let mut child = self.scope.last_call;
                     while let Some(index) = child.filter(|&i| i >= first_call) {
@@ -1457,7 +1479,7 @@ impl MacroLinkage {
             }
             if roots.is_empty() && defer_globs && (!deferred.is_empty() || !opaque_rules.is_empty())
             {
-                self.resolve_expanded_imports(uses, &generated_uses, types);
+                self.resolve_expanded_imports(uses, &expanded.uses, types);
                 defer_globs = false;
                 roots = std::mem::take(&mut deferred);
                 roots.reverse();
@@ -1469,7 +1491,7 @@ impl MacroLinkage {
                 return;
             }
         }
-        if generated.is_empty() && (generated_uses.is_empty() || self.exported.is_empty()) {
+        if generated.is_empty() && (expanded.uses.is_empty() || self.exported.is_empty()) {
             return;
         }
         for (name, dest, scope) in &self.textual_imports {
@@ -1481,7 +1503,7 @@ impl MacroLinkage {
             }
         }
         if !self.exported.is_empty() {
-            self.resolve_expanded_imports(uses, &generated_uses, types);
+            self.resolve_expanded_imports(uses, &expanded.uses, types);
         }
         // A nested call inside opaque tokens inherits its caller's scope, not
         // its arguments. Without a known argument list, consider every arm.
@@ -1521,19 +1543,21 @@ impl MacroLinkage {
                         tokens.collect(args.clone(), prefix);
                     }
                 }
-                if !tokens.no_mangle
-                    && !tokens.export_name
-                    && !tokens.computed
-                    && tokens.calls.is_empty()
-                {
-                    continue;
-                }
+                let linkage = tokens.no_mangle
+                    || tokens.export_name
+                    || tokens.computed
+                    || !tokens.calls.is_empty();
                 // A linkage token can belong to a disabled item. Check a known
-                // arm in isolation, without publishing any of its bindings.
-                if let Some(body) = output {
-                    let mut local = Self::default();
+                // arm in isolation. A late helper can still shadow a signature.
+                if let Some(body) = output
+                    && (linkage || (call.item && !call.scope.in_block))
+                {
+                    let mut local = Self {
+                        bare_imports: self.bare_imports,
+                        ..Self::default()
+                    };
                     let mut symbols = ScanReport::default();
-                    if call.visit_output(body, &mut local, &mut symbols, None)
+                    if call.visit_output(body, &mut local, &mut symbols, expanded)
                         && symbols.unresolved_linker_macro.is_none()
                         && symbols.upstream_symbols.is_empty()
                         && local.invocations.is_empty()
@@ -1543,8 +1567,10 @@ impl MacroLinkage {
                         continue;
                     }
                 }
-                report.unresolved_linker_macro = self.invocations[root].path.last().cloned();
-                return;
+                if linkage {
+                    report.unresolved_linker_macro = self.invocations[root].path.last().cloned();
+                    return;
+                }
             }
         }
     }
@@ -1638,7 +1664,7 @@ impl MacroLinkage {
 struct LinkerSymbols<'a> {
     report: &'a mut ScanReport,
     macros: &'a mut MacroLinkage,
-    generated_uses: Option<&'a mut Vec<Reexport>>,
+    expanded: Option<&'a mut ExpandedTypes>,
     module: Vec<String>,
     disabled: bool,
 }
@@ -1649,12 +1675,12 @@ impl MacroCall {
         body: TokenStream,
         macros: &mut MacroLinkage,
         report: &mut ScanReport,
-        generated_uses: Option<&mut Vec<Reexport>>,
+        expanded: &mut ExpandedTypes,
     ) -> bool {
         let mut visitor = LinkerSymbols {
             report,
             macros,
-            generated_uses,
+            expanded: (self.item && !self.scope.in_block).then_some(expanded),
             module: self.module.clone(),
             disabled: false,
         };
@@ -1731,12 +1757,32 @@ macro_rules! cfg_scopes {
 
 impl Visit<'_> for LinkerSymbols<'_> {
     cfg_scopes! {
-        visit_item: Item, visit_impl_item: ImplItem, visit_trait_item: TraitItem,
+        visit_impl_item: ImplItem, visit_trait_item: TraitItem,
         visit_foreign_item: ForeignItem, visit_stmt: Stmt, visit_expr: Expr,
         visit_variant: Variant, visit_field: Field, visit_field_value: FieldValue,
         visit_arm: Arm, visit_pat: Pat, visit_field_pat: FieldPat, visit_pat_rest: PatRest,
         visit_generic_param: GenericParam, visit_fn_arg: FnArg, visit_variadic: Variadic,
         visit_bare_fn_arg: BareFnArg, visit_bare_variadic: BareVariadic,
+    }
+
+    fn visit_item(&mut self, item: &syn::Item) {
+        if self.disabled {
+            return;
+        }
+        if !self.macros.scope.in_block
+            && let Some(expanded) = &mut self.expanded
+            && let Some((ident, vis, attrs, kind)) = item_type(item)
+            && !cfg_disabled(attrs)
+        {
+            expanded.declarations.push(DeclaredType {
+                path: binding_key(&self.module, &ident.to_string()),
+                kind,
+                definite: false,
+                restricted_to: (!is_public(vis)).then(|| visibility_depth(vis, self.module.len())),
+            });
+        }
+        visit::visit_item(self, item);
+        self.disabled = false;
     }
 
     fn visit_attribute(&mut self, attr: &syn::Attribute) {
@@ -1822,12 +1868,10 @@ impl Visit<'_> for LinkerSymbols<'_> {
                         .push((source, dest, self.macros.scope.clone()));
                 }
             }
-            // Expansion imports take part in macro lookup only, never in the
-            // source walk that discovers callable Rust paths.
-            if let Some(uses) = &mut self.generated_uses
-                && let Some(source) = self.macros.bare_imports.source(&self.module, item, &path)
-            {
-                uses.push(Reexport {
+            // Expansion imports can resolve macros and shadow signature types,
+            // but never supply callable Rust paths.
+            if let Some(expanded) = &mut self.expanded {
+                let import = |source| Reexport {
                     source,
                     module: self.module.clone(),
                     restricted_to: (!is_public(&item.vis))
@@ -1836,7 +1880,12 @@ impl Visit<'_> for LinkerSymbols<'_> {
                     macro_conditional: conditional,
                     type_only,
                     alias,
-                });
+                };
+                if let Some(source) = self.macros.bare_imports.source(&self.module, item, &path) {
+                    expanded.uses.push(import(source));
+                } else {
+                    expanded.declarations.extend(import(path).unresolved_type());
+                }
             }
         });
     }
@@ -1920,6 +1969,18 @@ struct Reexport {
 }
 
 impl Reexport {
+    // A renamed import can replace a primitive or prelude type. An
+    // unrenamed import of the corresponding standard type is still safe.
+    fn unresolved_type(&self) -> Option<DeclaredType> {
+        let name = self.alias.as_ref()?;
+        (!standard_type_import(self, name)).then(|| DeclaredType {
+            path: binding_key(&self.module, name),
+            kind: TypeKind::Other,
+            definite: false,
+            restricted_to: self.restricted_to,
+        })
+    }
+
     fn macro_target(&self, path: &[String], paths: &ImportPaths) -> Option<(Vec<String>, bool)> {
         if self.type_only {
             return None;
@@ -2028,23 +2089,16 @@ impl SynScan {
                 .or_insert(depth);
             return;
         };
-        let key = binding_key(&edge.module, name);
-        // A renamed import can replace a primitive or prelude type. An
-        // unrenamed import of the corresponding standard type is still safe.
-        if standard_type_import(edge, name) {
+        let Some(ty) = edge.unresolved_type() else {
+            let key = binding_key(&edge.module, name);
             bind(&mut self.types, key, !edge.conditional, depth);
             return;
-        }
+        };
         if !edge.type_only {
-            bind(&mut self.types, key.clone(), false, depth);
-            bind(&mut self.values, key.clone(), false, depth);
+            bind(&mut self.types, ty.path.clone(), false, depth);
+            bind(&mut self.values, ty.path.clone(), false, depth);
         }
-        self.declared_types.push(DeclaredType {
-            path: key,
-            kind: TypeKind::Other,
-            definite: false,
-            restricted_to: edge.restricted_to,
-        });
+        self.declared_types.push(ty);
     }
 
     fn bind_other_value(
@@ -2112,30 +2166,19 @@ impl SynScan {
                 LinkerSymbols {
                     report: &mut self.report,
                     macros: &mut self.macros,
-                    generated_uses: None,
+                    expanded: None,
                     module: module.to_vec(),
                     disabled: false,
                 }
                 .visit_item(item);
             }
-            let ty = match item {
-                syn::Item::Struct(s) => Some((&s.ident, &s.vis, &s.attrs)),
-                syn::Item::Type(t) => Some((&t.ident, &t.vis, &t.attrs)),
-                syn::Item::Trait(t) => Some((&t.ident, &t.vis, &t.attrs)),
-                syn::Item::TraitAlias(t) => Some((&t.ident, &t.vis, &t.attrs)),
-                syn::Item::Union(u) => Some((&u.ident, &u.vis, &u.attrs)),
-                syn::Item::Enum(e) => Some((&e.ident, &e.vis, &e.attrs)),
-                _ => None,
-            };
-            if let Some((ident, vis, attrs)) = ty {
+            // A source module's visibility also depends on the file it loads.
+            if let Some((ident, vis, attrs, kind)) = item_type(item)
+                && kind != TypeKind::Module
+            {
                 if cfg_disabled(attrs) {
                     continue;
                 }
-                let kind = if matches!(item, syn::Item::Enum(_)) {
-                    TypeKind::Enum
-                } else {
-                    TypeKind::Other
-                };
                 self.bind_type(module, ident, restriction(vis), definite(attrs), kind);
             }
             match item {
@@ -2422,7 +2465,7 @@ impl SynScan {
 
         // Resolve all sources against the same declarations, independent of
         // source order. Unknown imports may bind either or both namespaces.
-        let (_, sources) = self.import_sources();
+        let (_, sources) = self.import_sources(&self.uses);
         let glob_targets: BTreeSet<_> = self
             .uses
             .iter()
@@ -2469,9 +2512,10 @@ impl SynScan {
 
         // Recheck prefixes with the named shadows in place, including private
         // imports used by public edges. Count each declaration only once in aliases.
-        let (modules, sources) = self.import_sources();
+        let (modules, sources) = self.import_sources(&self.uses);
         // Resolve macro paths before dropping imports with unknown parents.
-        // Only the macro index sees generated modules, never the callable API.
+        // Keep the original sources for callable paths, even after expansion.
+        let mut expanded = ExpandedTypes::default();
         self.macros.modules = modules;
         self.macros.reserve(
             &self.uses,
@@ -2479,7 +2523,9 @@ impl SynScan {
             &self.types,
             &format!("{}_", self.safe),
             &mut self.report,
+            &mut expanded,
         );
+        self.resolve_expanded_types(expanded, &sources);
         for (edge, paths) in std::mem::take(&mut self.uses).into_iter().zip(sources) {
             if paths.is_empty() {
                 self.bind_unresolved(&edge);
@@ -2494,9 +2540,39 @@ impl SynScan {
         }
     }
 
+    // A generated import can name a source type, or a source glob can acquire
+    // a generated module prefix. Keep only the additional routes for claims.
+    fn resolve_expanded_types(&mut self, expanded: ExpandedTypes, sources: &[ImportPaths]) {
+        let new_prefixes = expanded
+            .declarations
+            .iter()
+            .any(|ty| ty.kind != TypeKind::Other);
+        self.declared_types.extend(expanded.declarations);
+        if expanded.uses.is_empty() && !new_prefixes {
+            return;
+        }
+        let mut uses = self.uses.clone();
+        uses.extend(expanded.uses);
+        let (_, paths) = self.import_sources(&uses);
+        for (index, (edge, paths)) in uses.into_iter().zip(paths).enumerate() {
+            let original = sources.get(index);
+            if original.is_none() && paths.is_empty() {
+                self.declared_types.extend(edge.unresolved_type());
+            }
+            for source in paths.into_keys() {
+                if !original.is_some_and(|old| old.contains_key(&source)) {
+                    self.expanded_type_uses.push(Reexport {
+                        source,
+                        ..edge.clone()
+                    });
+                }
+            }
+        }
+    }
+
     // Only real module paths can supply children. Resolve indirect globs
     // against those paths, not arbitrary permutations of other globs.
-    fn import_sources(&self) -> (ModuleIndex, Vec<ImportPaths>) {
+    fn import_sources(&self, uses: &[Reexport]) -> (ModuleIndex, Vec<ImportPaths>) {
         let mut modules = ModuleIndex::default();
         for ty in &self.declared_types {
             if ty.kind != TypeKind::Other
@@ -2511,7 +2587,7 @@ impl SynScan {
                 );
             }
         }
-        let sources = Self::resolve_sources(&mut modules, &self.uses, &self.types);
+        let sources = Self::resolve_sources(&mut modules, uses, &self.types);
         (modules, sources)
     }
 
@@ -2758,6 +2834,11 @@ impl SynScan {
         depth: usize,
     ) -> Vec<Vec<String>> {
         let include_conditional = matches!(routes, Routes::Claims);
+        let expanded = if include_conditional && namespace == Namespace::Type {
+            self.expanded_type_uses.as_slice()
+        } else {
+            &[]
+        };
         let mut aliases = Vec::new();
         let mut todo = vec![(path.to_vec(), depth)];
         let mut seen = BTreeMap::new();
@@ -2779,7 +2860,7 @@ impl SynScan {
             let Some((leaf, module)) = path.split_last() else {
                 continue;
             };
-            for edge in &self.uses {
+            for edge in self.uses.iter().chain(expanded) {
                 if ((edge.conditional || edge.restricted_to.is_some()) && !include_conditional)
                     || (edge.type_only && namespace == Namespace::Value)
                     || !visible_from(&path, depth, &edge.module)
@@ -5224,6 +5305,86 @@ pub use value_only::good;
             ]
         );
         assert_eq!(report.skipped_unfriendly, 10);
+    }
+
+    #[test]
+    fn scanner_checks_item_macro_types_in_the_invoking_module() {
+        let source = r#"
+macro_rules! aliases { () => { type u32 = u64; }; }
+macro_rules! forward { () => { aliases!(); }; }
+macro_rules! define { () => { macro_rules! helper { () => { type u32 = u64; }; } }; }
+pub mod api {
+    aliases!(); pub fn f(x: u32) -> u32 { x }
+    pub fn other(_: u16) {}
+}
+mod nested { forward!(); pub fn output() -> u32 { 0 } }
+pub use nested::output;
+pub mod late { define!(); helper!(); pub fn input(_: Option<*mut u32>) {} }
+pub mod conditional { #[cfg(feature = "wide")] aliases!(); pub fn maybe(_: u32) {} }
+pub mod sibling { pub fn f(x: u32) -> u32 { x } }
+pub fn keep() {}
+"#;
+        let report = scan_lib("probe", &[("src/lib.rs", source)]);
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_keep".into(), "probe::keep".into()),
+                ("probe_api_other".into(), "probe::api::other".into()),
+                ("probe_sibling_f".into(), "probe::sibling::f".into()),
+            ]
+        );
+        assert_eq!(report.skipped_unfriendly, 4);
+    }
+
+    #[test]
+    fn scanner_follows_item_macro_type_imports_without_exposing_generated_paths() {
+        let source = r#"
+mod types { pub type Wide = u64; pub fn ordinary() {} }
+mod more { pub type i8 = u64; }
+macro_rules! imports { () => {
+    use crate::types::{Wide as u32, ordinary as i32};
+    use crate::more::*;
+    use ::std::primitive::u64 as u8;
+    use std::primitive::{u64, u64 as i16};
+    mod inner { pub type u16 = u64; }
+    use self::inner as names;
+    pub use crate::types::ordinary;
+}; }
+pub mod api {
+    imports!(); use names::*;
+    pub fn named(_: u32) {} pub fn bytes(_: &[u8]) {} pub fn renamed(_: i16) {}
+    pub fn glob(_: i8) {} pub fn via_alias(_: u16) {}
+    pub fn real(_: i32, _: u64) {}
+}
+"#;
+        let report = scan_lib("probe", &[("src/lib.rs", source)]);
+        assert_eq!(
+            callees(&report),
+            [("probe_api_real".into(), "probe::api::real".into())]
+        );
+        assert_eq!(report.skipped_unfriendly, 5);
+    }
+
+    #[test]
+    fn scanner_keeps_disabled_and_block_local_macro_types_out_of_signatures() {
+        let source = r#"
+macro_rules! aliases { () => { type u32 = u64; }; }
+macro_rules! local { () => {
+    #[cfg(any())] type u32 = u64;
+    #[cfg(any())] use std::primitive::u64 as u32;
+    pub fn generated() { type u32 = u64; }
+    mod u32 {}
+}; }
+pub mod api {
+    #[cfg(any())] aliases!(); local!();
+    pub fn keep(x: u32) -> u32 { aliases!(); x }
+}
+"#;
+        let report = scan_lib("probe", &[("src/lib.rs", source)]);
+        assert_eq!(
+            callees(&report),
+            [("probe_api_keep".into(), "probe::api::keep".into())]
+        );
     }
 
     #[test]
