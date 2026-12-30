@@ -161,7 +161,7 @@ Known enrichments (today: `rx4`, `sha2`, `crc32fast`, `md-5`, `hex`, `base64`) m
 
 For other crates, rig auto-wraps a scanned public surface when sources are available (cargo registry / path / crates.io fetch):
 
-- Existing `#[no_mangle] extern "C"` functions are re-exported under the same name.
+- Existing `#[no_mangle] extern "C"` functions keep their names. Rig omits declarations that need a wrapper (`Option<*const T>`, `Option<*mut T>`, `&str`, `&[u8]`) and reserves those linker names.
 - Plain `pub fn` / `pub const fn` with only FFI-safe scalar/pointer types become `{crate}_{fn}` exports (facade ABI 2).
 - `&str` and `&[u8]` auto-wrap as a (`*const u8`, `usize` len) pair (explicit length; not NUL-terminated).
 - Host binders (Zig/Nim/C/C#/D/V) emit the discovered declarations; V also emits `pub fn` wrappers over `C.<export>`. See `.rig/shims/<crate>/surface.json`.
@@ -170,7 +170,7 @@ For other crates, rig auto-wraps a scanned public surface when sources are avail
 
 - Skipped: generics, `async`, `impl` methods/traits, tuples/arrays, other refs, `String`/`Vec`, `f16`/`f128`, `Option<scalar>` (non-niche), and other non-FFI-safe types.
 - Wrapped slices: `&str` / `&[u8]` as pointer+len (UTF-8 checked for `&str`; invalid UTF-8 early-returns).
-- Wrapped niches (safe): `Option<*T>` / `Option<NonNull<T>>` / `NonNull<T>` / `NonZero*` / `*const ()` / `*mut ()`, plus more `core::ffi::c_*` aliases; `extern "C-unwind"` treated like `extern "C"`.
+- Generated wrappers map null to `None` for optional raw pointers. `Option<NonNull<T>>` already has a nullable pointer ABI. Rig also handles `NonNull<T>`, `NonZero*`, `*const ()`, `*mut ()`, and `core::ffi::c_*` aliases. The same declaration rules apply to upstream `extern "C-unwind"` functions.
 - cbindgen runs only when the crate ships `cbindgen.toml` and the `cbindgen` binary is on `PATH` (provenance header only; scan remains canonical).
 - Crates with `#![forbid(unsafe_code)]` still work: unsafe lives only in the generated facade.
 - Auto-wrap caps at 256 symbols per crate; enrichments remain intentional for trait-heavy APIs (e.g. `sha2_hash_256`).

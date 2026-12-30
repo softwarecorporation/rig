@@ -11,7 +11,8 @@
 //! bare `str` as a return, non-`repr(C)` structs, `f16`/`f128`, `Option<scalar>`
 //! (non-niche), `dyn Trait`.
 //! Wrapped: `&str` / `&[u8]` (elided / `'a` / `'static` / `'_`) as (`*const u8`,
-//! `usize` len). Niches: `Option<*T>` / `Option<NonNull<_>>` / `NonNull` / `NonZero*`.
+//! `usize` len) and optional raw pointers as nullable pointers. Only generated
+//! wrappers can adapt these types. Niches: `Option<NonNull<_>>` / `NonNull` / `NonZero*`.
 //! `extern "C-unwind"` ≈ `extern "C"`. Frontiers: `docs/AUTOWRAP.md`.
 
 use proc_macro2::{Group, TokenStream, TokenTree};
@@ -410,9 +411,8 @@ pub fn parse_ffi_type_adapted(raw: &str) -> Option<(FfiType, TypeAdapt)> {
         .replace(' ', "");
     let t = t.as_str();
 
-    // `Option<T>` is FFI-safe iff `T` has a niche matching C nullability /
-    // NonZero layout (raw pointers, NonNull, NonZero*). Scalars like
-    // `Option<i32>` are rejected.
+    // NonNull and NonZero have a niche. Raw pointers need a wrapper to
+    // translate the tag; scalar options like `Option<i32>` are rejected.
     if let Some(inner) = strip_wrapped(t, "Option") {
         return parse_option_inner(inner);
     }
@@ -2925,6 +2925,19 @@ fn classify_item_fn(
 
     // Upstream already exports an unmangled C symbol: the façade links it through.
     if let Some(symbol) = symbol {
+        // No wrapper translates a tagged pointer or splits a Rust slice here.
+        // The linkage scan still reserves the name even if we omit its declaration.
+        if ret_adapt == TypeAdapt::OptionPtr
+            || params.iter().any(|p| {
+                matches!(
+                    p.adapt,
+                    TypeAdapt::OptionPtr | TypeAdapt::StrSlice | TypeAdapt::ByteSlice
+                )
+            })
+        {
+            report.skipped_unfriendly += 1;
+            return None;
+        }
         return Some(ExportFn {
             export_name: symbol,
             rust_callee: Some(callee),

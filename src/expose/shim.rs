@@ -1435,6 +1435,39 @@ mod tests {
     }
 
     #[test]
+    fn upstream_declarations_require_the_actual_c_abi() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'probe'\nversion = '1.0.0'\nedition = '2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            r#"
+#[export_name = "probe_take"] pub extern "C" fn tagged(_: Option<*const u8>) {}
+#[no_mangle] pub extern "C-unwind" fn give() -> Option<*mut u8> { None }
+#[no_mangle] pub extern "C" fn text(_: &str) {}
+#[no_mangle] pub extern "C" fn bytes(_: &[u8]) {}
+#[no_mangle] pub extern "C" fn direct(p: Option<std::ptr::NonNull<u8>>) -> Option<std::ptr::NonNull<u8>> { p }
+pub fn take(p: Option<*const u8>) -> Option<*const u8> { p }
+"#,
+        )
+        .unwrap();
+        let (_, header, _, _) =
+            build_generic_surface("probe", "1.0.0", Some(root), root, "probe_ffi", root, None)
+                .unwrap();
+        for name in ["probe_take(", "give(", "text(", "bytes("] {
+            assert!(!header.contains(name), "{header}");
+        }
+        assert!(header.contains("direct("), "{header}");
+        // The unsuitable upstream symbol still owns probe_take at link time.
+        assert!(header.contains("probe_take_2("), "{header}");
+    }
+
+    #[test]
     fn auto_wrap_reserves_panic_helpers() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
