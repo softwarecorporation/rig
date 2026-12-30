@@ -80,6 +80,8 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
         root.join("src/main.rs"),
         r#"fn main() {
             use rig_bindings::flatlib::*;
+            use std::ffi::{c_long, c_ulong};
+            let _: unsafe extern "C" fn(c_ulong, *const c_long) -> c_long = r#match;
             unsafe {
                 assert_eq!(r#match(2, &40), 42);
                 assert_eq!(self_(2, 40), 42);
@@ -98,7 +100,6 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
         .success();
 
     let binding = std::fs::read_to_string(root.join("src/rig_bindings/flatlib.rs")).unwrap();
-    assert!(binding.contains("r#match(r#async: core::ffi::c_ulong, self_: *const core::ffi::c_long) -> core::ffi::c_long"), "{binding}");
     assert!(binding.contains("#[link_name = \"self\"]"), "{binding}");
     assert!(
         !binding.contains("RIG_LOAD_PATH"),
@@ -109,16 +110,27 @@ fn rust_host_path_c_dep_links_and_calls_native_code() {
         "{binding}"
     );
 
-    let mut run = std::process::Command::new("cargo");
-    run.args(["run", "-q", "-j2"]).current_dir(root);
-    with_dll_dir(&mut run, &root.join("target/rig/flatlib"));
-    let run = run.output().unwrap();
-    assert!(
-        run.status.success(),
-        "host build/run failed:\n{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "sum=42");
+    // Cargo builds this no_std library alongside the ordinary host executable.
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#![no_std]\npub mod rig_bindings;\n",
+    )
+    .unwrap();
+    for edition in ["2021", "2015"] {
+        let cargo = root.join("Cargo.toml");
+        let text = std::fs::read_to_string(&cargo).unwrap();
+        std::fs::write(cargo, text.replace("2021", edition)).unwrap();
+        let mut run = std::process::Command::new("cargo");
+        run.args(["run", "-q", "-j2"]).current_dir(root);
+        with_dll_dir(&mut run, &root.join("target/rig/flatlib"));
+        let run = run.output().unwrap();
+        assert!(
+            run.status.success(),
+            "Rust {edition} host build/run failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "sum=42");
+    }
 
     let manifest = root.join("rig.toml");
     let mut doc: toml::Value = std::fs::read_to_string(&manifest).unwrap().parse().unwrap();
@@ -250,6 +262,7 @@ fn removing_a_default_output_preserves_a_second_dependency_using_it() {
     };
     assert!(lib("one").is_file() && lib("two").is_file());
     std::fs::write(native.join("keep"), "unrelated").unwrap();
+    let manifest = std::fs::read(root.join("rig.toml")).unwrap();
     rig()
         .current_dir(root)
         .args(["rm", "one"])
@@ -257,6 +270,14 @@ fn removing_a_default_output_preserves_a_second_dependency_using_it() {
         .success();
     assert!(!lib("one").exists());
     assert!(lib("two").is_file());
+    std::fs::write(root.join("rig.toml"), manifest).unwrap();
+    rig().current_dir(root).arg("sync").assert().success();
+    rig()
+        .current_dir(root)
+        .args(["rm", "one", "two"])
+        .assert()
+        .success();
+    assert!(!lib("one").exists() && !lib("two").exists());
     assert_eq!(
         std::fs::read_to_string(native.join("keep")).unwrap(),
         "unrelated"
@@ -264,7 +285,7 @@ fn removing_a_default_output_preserves_a_second_dependency_using_it() {
 }
 
 #[test]
-fn cargo_native_outputs_cannot_share_the_shim_staging_tree() {
+fn cargo_outputs_cannot_share_the_shim_staging_tree() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let package = root.join("vendor/probe");
@@ -275,13 +296,18 @@ fn cargo_native_outputs_cannot_share_the_shim_staging_tree() {
         "[package]\nname='probe'\nversion='0.1.0'\n",
     )
     .unwrap();
-    for native in [".rig/shims/probe", ".rig/shims/other/../probe/lib"] {
+    for output in [
+        "native='.rig/shims/probe'",
+        "native='.rig/shims/other/../probe/lib'",
+        "out='.rig/shims/probe/bindings.h'",
+        "out='.rig/shims/other/../probe/include/api.h'",
+    ] {
         write_rig_toml(
             root,
             "c",
             &format!(
                 "[dependencies.probe]\necosystem='cargo'\npath='vendor/probe'\n\
-                 [dependencies.probe.expose_opts]\nnative='{native}'\n"
+                 [dependencies.probe.expose_opts]\n{output}\n"
             ),
         );
         rig()
@@ -438,6 +464,15 @@ fn makefile_versioned_library_publishes_regular_files_and_loads() {
 
     let unrelated = native.join(format!("{lib}.99"));
     std::fs::write(&unrelated, "keep").unwrap();
+    // A regular copy can replace the linker symlink without changing the SONAME.
+    std::fs::write(
+        root.join("vendor/flatlib/Makefile"),
+        format!("all:\n\t$(CC) {flags} flatlib.c -o \"$(OUT).1\"\n\tcp \"$(OUT).1\" \"$(OUT)\"\n"),
+    )
+    .unwrap();
+    rig().current_dir(root).arg("sync").assert().success();
+    assert!(versioned.is_file() && other.is_file());
+    assert_flatlib_loads(root);
     let original = versioned.metadata().unwrap().permissions();
     let mut readonly = original.clone();
     readonly.set_readonly(true);
@@ -544,11 +579,11 @@ fn makefile_rejects_library_symlink_escaping_staging() {
     let native = root.join("target/rig/flatlib");
     std::fs::create_dir_all(&native).unwrap();
     std::fs::write(native.join("outside"), "keep").unwrap();
-    // From .rig-save-*/new, neither an existing nor a dangling link may escape.
+    // From the package's staging directory, neither an existing nor a dangling link may escape.
     for recipe in [
-        r#"ln -s ../../outside "$(OUT)""#,
-        r#"ln -s ../../missing "$(OUT)""#,
-        r#"touch "$(OUT)"; ln -s ../../outside "$(OUT).1""#,
+        r#"ln -s ../../../outside "$(OUT)""#,
+        r#"ln -s ../../../missing "$(OUT)""#,
+        r#"touch "$(OUT)"; ln -s ../../../outside "$(OUT).1""#,
         r#"touch "$(OUT)"; ln -s "$(OUT)" "$(OUT).1""#,
         r#"touch "$(OUT)"; ln -s "$(notdir $(OUT)).2" "$(OUT).1""#,
         r#"touch "$(OUT)"; mkdir "$(OUT).2"; ln -s "$(notdir $(OUT)).2" "$(OUT).1""#,
@@ -823,6 +858,13 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
         boom.join("src/lib.rs"),
         r#"
         pub fn div(a: i32, b: i32) -> i32 { if b == 0 { panic!("divide by zero") } a / b }
+        pub mod api {
+            use core::num::NonZeroU32;
+            pub fn maybe(x: Option<NonZeroU32>) -> Option<NonZeroU32> {
+                if x.is_none() { NonZeroU32::new(42) } else { None }
+            }
+            pub fn required(x: NonZeroU32) -> NonZeroU32 { x }
+        }
         extern "C" {
             fn boom_div(a: i32, b: i32) -> i32;
             fn boom_last_panic() -> *const std::ffi::c_char;
@@ -885,6 +927,8 @@ fn facade_turns_a_panic_into_a_fallback_value_instead_of_aborting() {
             "  if (boom_nested() != 42 || boom_last_panic()) return 3;\n",
             "  const char *nested = boom_diagnostic();\n",
             "  if (!nested || boom_last_panic() || strcmp(nested, \"divide by zero\")) return 4;\n",
+            "  if (boom_api_maybe(0) != 42 || boom_api_maybe(7) != 0) return 5;\n",
+            "  if (boom_api_required(0) != 0 || boom_api_required(7) != 7) return 6;\n",
             "  return 0;\n}\n"
         ),
     )

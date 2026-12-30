@@ -232,6 +232,21 @@ impl FfiType {
         }
     }
 
+    // Compare native declarations without losing typedefs in generated bindings.
+    pub(super) fn native_abi(&self) -> Self {
+        match self {
+            Self::CLong => Self::native_long(false),
+            Self::CULong => Self::native_long(true),
+            Self::Isize if isize::BITS == 64 => Self::I64,
+            Self::Isize if isize::BITS == 32 => Self::I32,
+            Self::Usize if usize::BITS == 64 => Self::U64,
+            Self::Usize if usize::BITS == 32 => Self::U32,
+            Self::ConstPtr(t) => Self::ConstPtr(Box::new(t.native_abi())),
+            Self::MutPtr(t) => Self::MutPtr(Box::new(t.native_abi())),
+            _ => self.clone(),
+        }
+    }
+
     pub fn v_ty(&self) -> String {
         match self {
             Self::CLong => Self::native_long(false).v_ty(),
@@ -335,6 +350,8 @@ pub enum TypeAdapt {
     NonNull,
     /// `NonZero*` ↔ integer (zero in → zero/nullish out).
     NonZero,
+    /// `Option<NonZero*>` ↔ integer (zero represents `None`).
+    OptionNonZero,
     /// `&str` ↔ (`*const u8`, `usize` len). This param is the pointer; the next
     /// synthetic `{name}_len` param supplies the byte length (UTF-8).
     StrSlice,
@@ -573,7 +590,7 @@ fn parse_option_inner(inner: &str) -> Option<(FfiType, TypeAdapt)> {
             TypeAdapt::Identity,
         ) => Some((ty, TypeAdapt::OptionPtr)),
         // NonZero* already collapsed to integers; Option<NonZeroU32> ≡ u32.
-        (ty, TypeAdapt::NonZero) => Some((ty, TypeAdapt::NonZero)),
+        (ty, TypeAdapt::NonZero) => Some((ty, TypeAdapt::OptionNonZero)),
         _ => None,
     }
 }

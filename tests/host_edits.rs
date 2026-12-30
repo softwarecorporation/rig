@@ -9,6 +9,62 @@ fn rig(root: &Path) -> Command {
 }
 
 #[test]
+fn disabled_csharp_sync_only_needs_an_unambiguous_project_for_existing_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = root.join("rig.toml");
+    let app = root.join("App.csproj");
+    let host = "[host]\nlanguage='csharp'\n";
+    fs::write(&manifest, host).unwrap();
+    rig(root).arg("sync").assert().success();
+    fs::write(&app, "<Project>\r\n</Project>\r\n").unwrap();
+    fs::write(
+        &manifest,
+        format!("{host}[dependencies.Lib]\necosystem='csharp'\nversion='1.0'\n"),
+    )
+    .unwrap();
+    rig(root).arg("sync").assert().success();
+    fs::write(root.join("Tests.csproj"), "<Project/>").unwrap();
+    fs::write(&manifest, host).unwrap();
+    rig(root)
+        .arg("sync")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("[host].manifest"));
+    fs::write(&manifest, format!("{host}manifest='App.csproj'\n")).unwrap();
+    rig(root).arg("sync").assert().success();
+    assert_eq!(
+        fs::read_to_string(app).unwrap(),
+        "<Project>\r\n</Project>\r\n"
+    );
+    fs::write(manifest, host).unwrap();
+    rig(root).arg("sync").assert().success();
+}
+
+#[test]
+fn removing_a_batch_does_not_resolve_another_removed_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("App.csproj");
+    fs::write(&project, "<Project>\n</Project>\n").unwrap();
+    fs::write(
+        root.join("rig.toml"),
+        "[host]\nlanguage='csharp'\n[dependencies.A]\necosystem='csharp'\nversion='1.0'\n\
+         [dependencies.B]\necosystem='csharp'\npath='B'\n\
+         [dependencies.Keep]\necosystem='csharp'\nversion='2.0'\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("B")).unwrap();
+    fs::write(root.join("B/B.csproj"), "<Project/>").unwrap();
+    rig(root).arg("sync").assert().success();
+    fs::remove_dir_all(root.join("B")).unwrap();
+    rig(root).args(["rm", "A", "B"]).assert().success();
+    let text = fs::read_to_string(project).unwrap();
+    assert_eq!(text.matches("Reference Include=").count(), 1);
+    assert!(text.contains("Include=\"Keep\""));
+}
+
+#[test]
 fn sibling_project_uses_normalized_paths_and_honors_global_disable_on_remove() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("tooling");

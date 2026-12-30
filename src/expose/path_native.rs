@@ -59,8 +59,14 @@ pub fn build_path_git_lib(
 
     let safe = name.replace('-', "_");
     let lib_name = format!("{safe}_native");
-    let staged = lock::stage_dir(&native_dir)?;
-    let dylib = shared_lib_path(&staged, &lib_name);
+    let outputs = lock::stage_dir(&native_dir)?;
+    // Multiple dependencies can share an output directory. Only discover files
+    // produced by this build, not another package's already staged SONAMEs.
+    let package = (outputs != native_dir)
+        .then(|| tempfile::tempdir_in(&outputs))
+        .transpose()?;
+    let staged = package.as_ref().map_or(outputs.as_path(), |dir| dir.path());
+    let dylib = shared_lib_path(staged, &lib_name);
     // Outside a transaction the staging directory is the live output directory.
     if dylib.is_symlink() {
         bail!("cannot replace symlink {}", dylib.display());
@@ -77,7 +83,7 @@ pub fn build_path_git_lib(
         _ => unreachable!(),
     }
 
-    let versioned = normalize_library_aliases(&staged, &dylib, staged != native_dir)?;
+    let versioned = normalize_library_aliases(staged, &dylib, package.is_some())?;
 
     if !dylib.is_file() {
         bail!(
@@ -122,6 +128,12 @@ pub fn build_path_git_lib(
         }
     }
     set_versioned_library(&native_dir, name, &versioned)?;
+    if package.is_some() {
+        for entry in std::fs::read_dir(staged)? {
+            let entry = entry?;
+            std::fs::rename(entry.path(), outputs.join(entry.file_name()))?;
+        }
+    }
 
     Ok(PathNativeBuild {
         lib_path: shared_lib_path(&native_dir, &lib_name),
@@ -199,18 +211,21 @@ fn normalize_library_aliases(
         links.insert(alias.to_owned(), target);
         Ok(())
     };
+    let mut versioned = Vec::new();
     if transaction {
         for entry in std::fs::read_dir(staged)? {
             let entry = entry?;
-            if entry.file_type()?.is_symlink() {
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
                 add_link(&entry.path())?;
+            } else if kind.is_file() && versioned_filename(&entry.path()).is_some() {
+                versioned.push(entry.path());
             }
         }
     } else if dylib.is_symlink() {
         add_link(dylib)?;
     }
 
-    let mut versioned = Vec::new();
     for (alias, mut target) in &links {
         let mut seen = BTreeSet::new();
         while let Some(next) = links.get(target) {
@@ -227,7 +242,7 @@ fn normalize_library_aliases(
                 alias.display()
             );
         }
-        if target != dylib {
+        if !transaction && target != dylib {
             versioned.push(target.clone());
         }
         if alias != dylib {

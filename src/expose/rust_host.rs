@@ -102,7 +102,8 @@ pub fn write_rust_path_native(
 //! Do not edit — regenerate with `rig sync`.
 #![allow(dead_code, unused_imports, non_snake_case, clippy::all)]
 
-use core::ffi::{{c_char, c_void}};
+extern crate core;
+use self::core::ffi::{{c_char, c_void}};
 
 // Windows: raw-dylib needs no import library (`{lib}.lib`) for the DLL.
 #[cfg_attr(windows, link(name = "{lib}", kind = "raw-dylib"))]

@@ -174,11 +174,10 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
                     .any(|p| matches!(p.adapt, TypeAdapt::NonNull | TypeAdapt::OptionNonNull)))
     });
     let needs_non_zero = exports.iter().any(|e| {
-        matches!(e.kind, ExportKind::AutoWrap | ExportKind::UpstreamExternC)
-            && (matches!(e.ret_adapt, TypeAdapt::NonZero)
-                || e.params
-                    .iter()
-                    .any(|p| matches!(p.adapt, TypeAdapt::NonZero)))
+        e.kind == ExportKind::AutoWrap
+            && e.params
+                .iter()
+                .any(|p| matches!(p.adapt, TypeAdapt::NonZero | TypeAdapt::OptionNonZero))
     });
     if needs_c_void {
         out.push_str("use std::os::raw::c_void;\n");
@@ -242,6 +241,9 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
                     ));
                     arg_exprs.push(p.name.clone());
                 }
+                TypeAdapt::OptionNonZero => {
+                    arg_exprs.push(format!("{}::new({})", nonzero_type_name(&p.ty), p.name));
+                }
                 TypeAdapt::StrSlice => {
                     let len = e.params.get(pi + 1).map(|q| q.name.as_str()).unwrap_or("0");
                     pre.push_str(&format!(
@@ -286,6 +288,7 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
             }
             TypeAdapt::NonNull => format!("{call}.as_ptr()"),
             TypeAdapt::NonZero => format!("{call}.get()"),
+            TypeAdapt::OptionNonZero => format!("{call}.map_or(0, |n| n.get())"),
         };
         let body = format!("{pre}{body_core}");
         let ret = e.ret.rust_ty();

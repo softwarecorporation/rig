@@ -77,12 +77,12 @@ fn unambiguous_exports(exports: Vec<ExportFn>) -> Vec<ExportFn> {
             continue;
         };
         if let Some(first) = &out[index]
-            && (first.ret != export.ret
+            && (first.ret.native_abi() != export.ret.native_abi()
                 || first
                     .params
                     .iter()
-                    .map(|p| &p.ty)
-                    .ne(export.params.iter().map(|p| &p.ty)))
+                    .map(|p| p.ty.native_abi())
+                    .ne(export.params.iter().map(|p| p.ty.native_abi())))
         {
             out[index] = None;
         }
@@ -457,6 +457,32 @@ mod tests {
             exports[0].params[0].ty,
             FfiType::MutPtr(Box::new(FfiType::I32))
         );
+    }
+
+    #[test]
+    fn native_integer_aliases_agree_only_at_the_same_width_and_signedness() {
+        let exports = scan_header_text(
+            "long wide(unsigned long *x); int64_t wide(uint64_t *y);\n\
+             long narrow(unsigned long *x); int32_t narrow(uint32_t *y);\n\
+             size_t sizes(ptrdiff_t); uint64_t sizes(int64_t);\n\
+             size_t short_sizes(ptrdiff_t); uint32_t short_sizes(int32_t);\n\
+             long signedness(void); unsigned long signedness(void);\n\
+             int params(long); int params(unsigned long);\n\
+             int qual(long *x); int qual(const long *x);",
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        let long = if size_of::<std::ffi::c_long>() == 8 {
+            "wide"
+        } else {
+            "narrow"
+        };
+        let size = if usize::BITS == 64 {
+            "sizes"
+        } else {
+            "short_sizes"
+        };
+        assert_eq!(names, [long, size]);
+        assert_eq!(exports[0].ret, FfiType::CLong);
     }
 
     #[test]
