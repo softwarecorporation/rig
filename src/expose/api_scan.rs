@@ -380,6 +380,8 @@ pub struct ScanReport {
     pub skipped_impl_methods: usize,
     /// `pub fn`s in private modules that are not re-exported at the crate root.
     pub skipped_private: usize,
+    /// Otherwise reachable names withheld because a glob's contents are unknown.
+    pub skipped_unresolved_globs: Vec<String>,
     /// Source files `syn` could not parse (their items are not exported).
     pub parse_errors: usize,
     pub source_root: Option<PathBuf>,
@@ -673,9 +675,10 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         fns: Vec::new(),
         other_values: Vec::new(),
         uses: Vec::new(),
-        bindings: BTreeMap::new(),
+        values: BTreeMap::new(),
         types: BTreeMap::new(),
-        public_types: Vec::new(),
+        declared_types: Vec::new(),
+        unresolved_globs: BTreeMap::new(),
         active: BTreeSet::new(),
     };
     let Some(lib) = lib else {
@@ -686,8 +689,11 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
 
     // Two distinct values reaching the same glob name make that Rust path
     // ambiguous. A suffixed C symbol cannot fix an ambiguous Rust callee.
-    let modules = scan.public_modules();
-    let mut claims = BTreeMap::new();
+    let (type_claims, shadows) = scan.type_claims();
+    let modules = scan.public_modules(Routes::Callable(&type_claims));
+    let diagnostic_modules = (!scan.unresolved_globs.is_empty())
+        .then(|| scan.public_modules(Routes::IgnoringUnresolved(&type_claims)));
+    let mut claims = Claims::new();
     let functions = std::mem::take(&mut scan.fns);
     for (path, depth) in scan
         .other_values
@@ -695,30 +701,32 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         .map(|(path, depth)| (path, *depth))
         .chain(functions.iter().map(|f| (&f.path, 0)))
     {
-        for alias in scan.aliases(path, Namespace::Value, true, &path[..depth]) {
+        for alias in scan.aliases(path, Namespace::Value, Routes::Claims, depth) {
             *claims.entry(path_key(&alias)).or_insert(0) += 1;
         }
     }
     let mut candidates = Vec::new();
     for found in functions {
         let mut path = found.path;
+        let declaring_module = path_key(&path[..path.len() - 1]);
         let mut callable = found.public_chain;
         if !callable {
-            if let Some(alias) = scan
-                .aliases(&path, Namespace::Value, false, &[])
-                .into_iter()
-                .filter(|alias| claims[&path_key(alias)] == 1)
-                .filter_map(|alias| {
-                    let (leaf, module) = alias.split_last()?;
-                    Some(child_path(modules.get(module)?, leaf))
-                })
-                .min_by_key(Vec::len)
-            {
+            if let Some(alias) = scan.public_path(&path, &modules, Routes::Callable(&claims)) {
                 path = alias;
                 callable = true;
             } else if found.item.sig.abi.is_none()
                 || exported_symbol(&found.item.attrs, &found.item.sig.ident.to_string()).is_none()
             {
+                if let Some(modules) = &diagnostic_modules
+                    && let Some(alias) =
+                        scan.public_path(&path, modules, Routes::IgnoringUnresolved(&claims))
+                {
+                    scan.report.skipped_unresolved_globs.push(format!(
+                        "{}::{}",
+                        scan.safe,
+                        alias.join("::")
+                    ));
+                }
                 scan.report.skipped_private += 1;
                 continue;
             }
@@ -731,6 +739,7 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
             .join("_");
         if let Some(export) = classify_item_fn(
             &found.item,
+            shadows.get(&declaring_module),
             &scan.safe,
             &export_stem,
             callee,
@@ -739,6 +748,12 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         {
             candidates.push((path.len(), export));
         }
+    }
+    if !scan.report.skipped_unresolved_globs.is_empty() {
+        eprintln!(
+            "warn: unresolved glob imports may make these paths ambiguous; skipping {}. This can also skip valid exports that do not collide.",
+            scan.report.skipped_unresolved_globs.join(", ")
+        );
     }
     // A real symbol cannot be renamed. Give the next claim to the shallowest
     // Rust path, and never use a suffix already claimed by another declaration.
@@ -798,6 +813,10 @@ fn same_path(left: &[String], right: &[String]) -> bool {
             .all(|(a, b)| plain_ident(a) == plain_ident(b))
 }
 
+fn visible_from(path: &[String], depth: usize, importer: &[String]) -> bool {
+    importer.len() >= depth && same_path(&path[..depth], &importer[..depth])
+}
+
 struct FoundFn {
     path: Vec<String>,
     public_chain: bool,
@@ -808,6 +827,52 @@ struct FoundFn {
 enum Namespace {
     Type,
     Value,
+}
+
+type Claims = BTreeMap<Vec<String>, usize>;
+
+#[derive(Clone, Copy)]
+enum Routes<'a> {
+    Claims,
+    Callable(&'a Claims),
+    // Find the otherwise reachable name to report, never to emit.
+    IgnoringUnresolved(&'a Claims),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TypeKind {
+    Module,
+    Enum,
+    Other,
+}
+
+struct DeclaredType {
+    path: Vec<String>,
+    kind: TypeKind,
+    definite: bool,
+    // None is public; even a restriction to the crate root is not public.
+    restricted_to: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    definite: bool,
+    depth: usize,
+}
+
+type Bindings = BTreeMap<Vec<String>, Binding>;
+
+// Explicit bindings win over globs, even if private or declared later. A
+// second route can make a binding unconditional or widen its visible scope.
+fn bind(bindings: &mut Bindings, path: Vec<String>, definite: bool, depth: usize) -> bool {
+    let Some(old) = bindings.get_mut(&path) else {
+        bindings.insert(path, Binding { definite, depth });
+        return true;
+    };
+    let changed = (definite && !old.definite) || depth < old.depth;
+    old.definite |= definite;
+    old.depth = old.depth.min(depth);
+    changed
 }
 
 enum BareImports {
@@ -846,10 +911,12 @@ struct SynScan {
     uses: Vec<Reexport>,
     // A possible binding blocks a callable glob, but only a definite one
     // rules out competitors from the glob in every configuration.
-    bindings: BTreeMap<Vec<String>, BTreeMap<String, bool>>,
-    types: BTreeMap<Vec<String>, bool>,
-    // Public types compete for a name, but only modules expose descendants.
-    public_types: Vec<(Vec<String>, bool)>,
+    values: Bindings,
+    types: Bindings,
+    // Restricted types can compete for a name, but only public modules expose descendants.
+    declared_types: Vec<DeclaredType>,
+    // How far each module's unresolved globs can be forwarded.
+    unresolved_globs: BTreeMap<Vec<String>, usize>,
     active: BTreeSet<PathBuf>,
 }
 
@@ -858,11 +925,58 @@ struct Reexport {
     // Compare sources as keys; keep the destination spelling for Rust callees.
     source: Vec<String>,
     module: Vec<String>,
-    public: bool,
+    restricted_to: Option<usize>,
     conditional: bool,
     type_only: bool,
     // A glob preserves the leaf name of each direct child.
     alias: Option<String>,
+}
+
+// One entry per concrete declaration, with any unconditional route winning.
+type ImportPaths = BTreeMap<Vec<String>, bool>;
+
+#[derive(Default)]
+struct ModuleIndex {
+    children: BTreeMap<Vec<String>, BTreeMap<String, Bindings>>,
+}
+
+impl ModuleIndex {
+    fn insert(
+        &mut self,
+        parent: &[String],
+        name: &str,
+        path: Vec<String>,
+        definite: bool,
+        depth: usize,
+    ) -> bool {
+        let paths = self
+            .children
+            .entry(path_key(parent))
+            .or_default()
+            .entry(plain_ident(name).to_owned())
+            .or_default();
+        bind(paths, path, definite, depth)
+    }
+
+    // Consume a segment before following another alias. Even a recursive
+    // module alias can only lead to existing children, never a longer prefix.
+    fn resolve(&self, source: &[String], importer: &[String]) -> ImportPaths {
+        let mut paths = ImportPaths::from([(Vec::new(), true)]);
+        for segment in source {
+            let mut next = ImportPaths::new();
+            for (parent, definite) in paths {
+                if let Some(children) = self.children.get(&parent).and_then(|m| m.get(segment)) {
+                    for (path, binding) in children {
+                        if visible_from(&parent, binding.depth, importer) {
+                            *next.entry(path.clone()).or_default() |= definite && binding.definite;
+                        }
+                    }
+                }
+            }
+            paths = next;
+        }
+        paths
+    }
 }
 
 impl SynScan {
@@ -895,58 +1009,78 @@ impl SynScan {
         result
     }
 
-    // Explicit value bindings win over globs, even if private or declared later.
-    fn bind(&mut self, module: &[String], name: String, definite: bool) {
-        *self
-            .bindings
-            .entry(path_key(module))
-            .or_default()
-            .entry(name)
-            .or_default() |= definite;
-    }
-
-    fn bind_unresolved(&mut self, module: &[String], name: &str) {
-        self.types.entry(binding_key(module, name)).or_default();
-        self.bind(module, plain_ident(name).to_owned(), false);
+    fn bind_unresolved(&mut self, edge: &Reexport) {
+        let depth = edge.restricted_to.unwrap_or(0);
+        let Some(name) = &edge.alias else {
+            self.unresolved_globs
+                .entry(path_key(&edge.module))
+                .and_modify(|old| *old = (*old).min(depth))
+                .or_insert(depth);
+            return;
+        };
+        let key = binding_key(&edge.module, name);
+        // A renamed import can replace a primitive or prelude type. An
+        // unrenamed import of the corresponding standard type is still safe.
+        if standard_type_import(edge, name) {
+            bind(&mut self.types, key, !edge.conditional, depth);
+            return;
+        }
+        if !edge.type_only {
+            bind(&mut self.types, key.clone(), false, depth);
+            bind(&mut self.values, key.clone(), false, depth);
+        }
+        self.declared_types.push(DeclaredType {
+            path: key,
+            kind: TypeKind::Other,
+            definite: false,
+            restricted_to: edge.restricted_to,
+        });
     }
 
     fn bind_other_value(
         &mut self,
         module: &[String],
         ident: &syn::Ident,
-        public: bool,
+        depth: usize,
         attrs: &[syn::Attribute],
         scope: Scope,
     ) {
         if cfg_disabled(attrs) {
             return;
         }
-        self.bind(
-            module,
-            ident.unraw().to_string(),
+        bind(
+            &mut self.values,
+            binding_key(module, &ident.to_string()),
             scope != Scope::Conditional && !has_cfg(attrs),
+            depth,
         );
         // A feature can introduce a competing value even though we cannot
         // generate a wrapper that depends on that feature being enabled.
-        if public {
-            self.other_values
-                .push((child_path(module, ident.to_string()), 0));
-        }
+        self.other_values
+            .push((child_path(module, ident.to_string()), depth));
     }
 
     fn bind_type(
         &mut self,
         module: &[String],
         ident: &syn::Ident,
-        public: bool,
+        restricted_to: Option<usize>,
         definite: bool,
-        is_module: bool,
+        kind: TypeKind,
     ) {
         let path = child_path(module, ident.to_string());
-        *self.types.entry(path_key(&path)).or_default() |= definite;
-        if public {
-            self.public_types.push((path, is_module && definite));
-        }
+        bind(
+            &mut self.types,
+            path_key(&path),
+            definite,
+            restricted_to.unwrap_or(0),
+        );
+        self.declared_types.push(DeclaredType {
+            path,
+            kind,
+            definite,
+            restricted_to,
+        });
     }
 
     fn record_symbol(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
@@ -968,6 +1102,9 @@ impl SynScan {
         source_dir: &Path,
     ) {
         let definite = |attrs: &[syn::Attribute]| scope != Scope::Conditional && !has_cfg(attrs);
+        // Enum variants share the enum's visibility in this module.
+        let depth = |vis: &syn::Visibility| visibility_depth(vis, module.len());
+        let restriction = |vis: &syn::Visibility| (!is_public(vis)).then(|| depth(vis));
         for item in items {
             let ty = match item {
                 syn::Item::Struct(s) => Some((&s.ident, &s.vis, &s.attrs)),
@@ -982,7 +1119,12 @@ impl SynScan {
                 if cfg_disabled(attrs) {
                     continue;
                 }
-                self.bind_type(module, ident, is_public(vis), definite(attrs), false);
+                let kind = if matches!(item, syn::Item::Enum(_)) {
+                    TypeKind::Enum
+                } else {
+                    TypeKind::Other
+                };
+                self.bind_type(module, ident, restriction(vis), definite(attrs), kind);
             }
             match item {
                 syn::Item::Use(u) if !cfg_disabled(&u.attrs) => {
@@ -991,16 +1133,15 @@ impl SynScan {
                 syn::Item::Fn(f) if !cfg_disabled(&f.attrs) => {
                     self.record_symbol(&f.attrs, &f.sig.ident);
                     if !is_public(&f.vis) || !definite(&f.attrs) {
-                        self.bind_other_value(
-                            module,
-                            &f.sig.ident,
-                            is_public(&f.vis),
-                            &f.attrs,
-                            scope,
-                        );
+                        self.bind_other_value(module, &f.sig.ident, depth(&f.vis), &f.attrs, scope);
                         continue;
                     }
-                    self.bind(module, f.sig.ident.unraw().to_string(), true);
+                    bind(
+                        &mut self.values,
+                        binding_key(module, &f.sig.ident.to_string()),
+                        true,
+                        0,
+                    );
                     self.fns.push(FoundFn {
                         path: child_path(module, f.sig.ident.to_string()),
                         public_chain: scope == Scope::Public,
@@ -1008,25 +1149,23 @@ impl SynScan {
                     });
                 }
                 syn::Item::Const(c) => {
-                    self.bind_other_value(module, &c.ident, is_public(&c.vis), &c.attrs, scope);
+                    self.bind_other_value(module, &c.ident, depth(&c.vis), &c.attrs, scope);
                 }
                 syn::Item::Static(s) => {
                     self.record_symbol(&s.attrs, &s.ident);
-                    self.bind_other_value(module, &s.ident, is_public(&s.vis), &s.attrs, scope);
+                    self.bind_other_value(module, &s.ident, depth(&s.vis), &s.attrs, scope);
                 }
                 syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
                     // A pub(crate) constructor can make a public glob ambiguous
                     // even though the consumer cannot call the constructor.
                     // A conditional private field may disappear and expose the constructor.
-                    let mut depth = visibility_depth(&s.vis, module.len());
+                    let mut constructor_depth = depth(&s.vis);
                     for field in &s.fields {
                         if !field_may_be_absent(&field.attrs) {
-                            depth = depth.max(visibility_depth(&field.vis, module.len()));
+                            constructor_depth = constructor_depth.max(depth(&field.vis));
                         }
                     }
-                    self.bind(module, s.ident.unraw().to_string(), definite(&s.attrs));
-                    self.other_values
-                        .push((child_path(module, s.ident.to_string()), depth));
+                    self.bind_other_value(module, &s.ident, constructor_depth, &s.attrs, scope);
                 }
                 syn::Item::Enum(e) => {
                     let variants = child_path(module, e.ident.to_string());
@@ -1038,15 +1177,15 @@ impl SynScan {
                         self.bind_type(
                             &variants,
                             &variant.ident,
-                            public,
+                            restriction(&e.vis),
                             definite(&e.attrs) && !has_cfg(&variant.attrs),
-                            false,
+                            TypeKind::Other,
                         );
                         if !matches!(variant.fields, syn::Fields::Named(_)) {
                             self.bind_other_value(
                                 &variants,
                                 &variant.ident,
-                                public,
+                                depth(&e.vis),
                                 &variant.attrs,
                                 scope.nested(public, &e.attrs),
                             );
@@ -1060,23 +1199,23 @@ impl SynScan {
                             syn::ForeignItem::Fn(f) => self.bind_other_value(
                                 module,
                                 &f.sig.ident,
-                                is_public(&f.vis),
+                                depth(&f.vis),
                                 &f.attrs,
                                 block_scope,
                             ),
                             syn::ForeignItem::Static(s) => self.bind_other_value(
                                 module,
                                 &s.ident,
-                                is_public(&s.vis),
+                                depth(&s.vis),
                                 &s.attrs,
                                 block_scope,
                             ),
                             syn::ForeignItem::Type(t) if !cfg_disabled(&t.attrs) => self.bind_type(
                                 module,
                                 &t.ident,
-                                is_public(&t.vis),
+                                restriction(&t.vis),
                                 block_scope != Scope::Conditional && !has_cfg(&t.attrs),
-                                false,
+                                TypeKind::Other,
                             ),
                             _ => {}
                         }
@@ -1100,7 +1239,13 @@ impl SynScan {
                         continue;
                     }
                     if m.attrs.iter().any(|a| cfg_attr_has(&a.meta, "path")) {
-                        self.bind_type(module, &m.ident, is_public(&m.vis), false, true);
+                        self.bind_type(
+                            module,
+                            &m.ident,
+                            restriction(&m.vis),
+                            false,
+                            TypeKind::Module,
+                        );
                         self.report.skipped_unfriendly += 1;
                         continue;
                     }
@@ -1133,9 +1278,9 @@ impl SynScan {
                         self.bind_type(
                             module,
                             &m.ident,
-                            is_public(&m.vis),
+                            restriction(&m.vis),
                             effective != Scope::Conditional,
-                            true,
+                            TypeKind::Module,
                         );
                     }
                 }
@@ -1187,20 +1332,31 @@ impl SynScan {
             }
             syn::UseTree::Glob(_) => (None, false),
         };
+        let restricted_to =
+            (!is_public(&item.vis)).then(|| visibility_depth(&item.vis, module.len()));
         if type_only && let Some(name) = &alias {
-            *self.types.entry(binding_key(module, name)).or_default() |= !conditional;
+            bind(
+                &mut self.types,
+                binding_key(module, name),
+                !conditional,
+                restricted_to.unwrap_or(0),
+            );
         }
+        let import = |source| Reexport {
+            source,
+            module: module.to_vec(),
+            restricted_to,
+            conditional,
+            type_only,
+            alias,
+        };
         // Since 2018, a leading `::` names an external crate.
         if item.leading_colon.is_some() && !matches!(self.bare_imports, BareImports::CrateRoot) {
-            if !type_only && let Some(name) = alias {
-                self.bind_unresolved(module, &name);
-            }
+            self.bind_unresolved(&import(prefix));
             return;
         }
         // A private glob can supply the module prefix of a public re-export.
-        // Keep it for resolution only; resolve_imports drops non-public edges.
-        let public = is_public(&item.vis);
-
+        // Keep it for resolution and local claims, not as a callable edge.
         // Resolve each branch of a group separately: `use {a::f, self::b::g}`
         // has two different starting points in Rust 2015.
         let mut source = match prefix.first().map(String::as_str) {
@@ -1211,9 +1367,7 @@ impl SynScan {
                 BareImports::CrateRoot => Vec::new(),
                 BareImports::CurrentModule => module.to_vec(),
                 BareImports::Unknown => {
-                    if !type_only && let Some(name) = alias {
-                        self.bind_unresolved(module, &name);
-                    }
+                    self.bind_unresolved(&import(prefix));
                     return;
                 }
             },
@@ -1229,14 +1383,7 @@ impl SynScan {
                 _ => source.push(segment),
             }
         }
-        self.uses.push(Reexport {
-            source: path_key(&source),
-            module: module.to_vec(),
-            public,
-            conditional,
-            type_only,
-            alias,
-        });
+        self.uses.push(import(path_key(&source)));
     }
 
     fn resolve_imports(&mut self) {
@@ -1246,14 +1393,15 @@ impl SynScan {
             let mut changed = false;
             for edge in &self.uses {
                 if let Some(alias) = &edge.alias
-                    && let Some(&definite) = self.types.get(&edge.source)
+                    && let Some(&binding) = self.types.get(&edge.source)
+                    && visible_from(&edge.source, binding.depth, &edge.module)
                 {
-                    let target = binding_key(&edge.module, alias);
-                    let definite = definite && !edge.conditional;
-                    if self.types.get(&target).is_none_or(|old| definite && !old) {
-                        self.types.insert(target, definite);
-                        changed = true;
-                    }
+                    changed |= bind(
+                        &mut self.types,
+                        binding_key(&edge.module, alias),
+                        binding.definite && !edge.conditional,
+                        binding.depth.max(edge.restricted_to.unwrap_or(0)),
+                    );
                 }
             }
             if !changed {
@@ -1261,54 +1409,38 @@ impl SynScan {
             }
         }
 
-        // Only real module paths can supply children. Resolve indirect globs
-        // against those paths, not arbitrary permutations of other globs.
-        let modules: BTreeSet<_> = self
-            .bindings
-            .keys()
-            .cloned()
-            .chain(self.types.keys().map(|p| p[..p.len() - 1].to_vec()))
-            .chain(self.uses.iter().map(|edge| path_key(&edge.module)))
-            .collect();
-        let indirect: Vec<_> = self
-            .uses
-            .extract_if(.., |edge| {
-                edge.alias.is_none()
-                    && (!modules.contains(&edge.source)
-                        || self.types.get(&edge.source) == Some(&false))
-            })
-            .collect();
-        let direct = self.uses.len();
-        self.resolve_globs(&indirect, &modules);
-
         // Resolve all sources against the same declarations, independent of
         // source order. Unknown imports may bind either or both namespaces.
+        let sources = self.import_sources();
         let glob_targets: BTreeSet<_> = self
             .uses
             .iter()
             .filter(|edge| edge.alias.is_none())
-            .map(|edge| &edge.module)
+            .map(|edge| path_key(&edge.module))
+            .chain(self.unresolved_globs.keys().cloned())
             .collect();
         let mut types = Vec::new();
         let mut values = Vec::new();
-        for edge in &self.uses {
+        for (index, edge) in self.uses.iter().enumerate() {
             if let Some(alias) = &edge.alias
                 && !edge.type_only
-                && glob_targets.contains(&edge.module)
+                && glob_targets.contains(&path_key(&edge.module))
             {
-                let mut ty = None;
+                let mut ty = (sources[index].is_empty() && standard_type_import(edge, alias))
+                    .then_some(true);
                 let mut value = None;
-                for (path, definite) in self.import_paths(&edge.source, Namespace::Value) {
-                    let Some((leaf, module)) = path.split_last() else {
-                        continue;
-                    };
-                    if let Some(&known) = self.types.get(&path) {
-                        *ty.get_or_insert(false) |= known && definite;
-                    }
-                    if let Some(&known) =
-                        self.bindings.get(module).and_then(|names| names.get(leaf))
+                for (path, definite) in self.import_paths(index, &sources) {
+                    if let Some(binding) = self.types.get(&path)
+                        && visible_from(&path, binding.depth, &edge.module)
                     {
-                        *value.get_or_insert(false) |= known && definite;
+                        *ty.get_or_insert(false) |= binding.definite && definite;
+                    }
+                    // A named struct import only brings in its constructor if
+                    // the importing module can see all of its fields.
+                    if let Some(binding) = self.values.get(&path)
+                        && visible_from(&path, binding.depth, &edge.module)
+                    {
+                        *value.get_or_insert(false) |= binding.definite && definite;
                     }
                 }
                 // A merely possible value does not rule out a type in other builds.
@@ -1316,149 +1448,179 @@ impl SynScan {
                     types.push((
                         binding_key(&edge.module, alias),
                         ty == Some(true) && !edge.conditional,
+                        edge.restricted_to.unwrap_or(0),
                     ));
                 }
                 if value.is_some() || ty != Some(true) {
                     values.push((
-                        edge.module.clone(),
-                        plain_ident(alias).to_owned(),
+                        binding_key(&edge.module, alias),
                         value == Some(true) && !edge.conditional,
+                        edge.restricted_to.unwrap_or(0),
                     ));
                 }
             }
         }
-        for (path, definite) in types {
-            *self.types.entry(path).or_default() |= definite;
+        for (path, definite, depth) in types {
+            bind(&mut self.types, path, definite, depth);
         }
-        for (module, name, definite) in values {
-            self.bind(&module, name, definite);
+        for (path, definite, depth) in values {
+            bind(&mut self.values, path, definite, depth);
         }
 
         // Recheck prefixes with the named shadows in place, including private
         // imports used by public edges. Count each declaration only once in aliases.
-        self.uses.truncate(direct);
-        self.resolve_globs(&indirect, &modules);
-        let mut resolved = Vec::new();
-        for edge in self.uses.iter().filter(|edge| edge.public) {
-            let (Some(_), Some((leaf, module))) = (&edge.alias, edge.source.split_last()) else {
-                resolved.push(edge.clone());
-                continue;
-            };
-            for (mut source, definite) in self.import_paths(module, Namespace::Type) {
-                if !modules.contains(&source) {
-                    continue;
-                }
-                source.push(leaf.clone());
-                resolved.push(Reexport {
+        let sources = self.import_sources();
+        for (edge, paths) in std::mem::take(&mut self.uses).into_iter().zip(sources) {
+            if paths.is_empty() {
+                self.bind_unresolved(&edge);
+            }
+            for (source, definite) in paths {
+                self.uses.push(Reexport {
                     source,
                     conditional: edge.conditional || !definite,
                     ..edge.clone()
                 });
             }
         }
-        self.uses = resolved;
     }
 
-    fn resolve_globs(&mut self, globs: &[Reexport], modules: &BTreeSet<Vec<String>>) {
-        let mut seen = BTreeSet::new();
+    // Only real module paths can supply children. Resolve indirect globs
+    // against those paths, not arbitrary permutations of other globs.
+    fn import_sources(&self) -> Vec<ImportPaths> {
+        let mut modules = ModuleIndex::default();
+        for ty in &self.declared_types {
+            if ty.kind != TypeKind::Other
+                && let Some((name, parent)) = ty.path.split_last()
+            {
+                modules.insert(
+                    parent,
+                    name,
+                    path_key(&ty.path),
+                    ty.definite,
+                    ty.restricted_to.unwrap_or(0),
+                );
+            }
+        }
         loop {
-            let before = self.uses.len();
-            for (index, edge) in globs.iter().enumerate() {
-                for (source, definite) in self.import_paths(&edge.source, Namespace::Type) {
-                    let conditional = edge.conditional || !definite;
-                    if modules.contains(&source)
-                        && seen.insert((index, source.clone(), conditional))
-                    {
-                        self.uses.push(Reexport {
-                            source,
-                            conditional,
-                            ..edge.clone()
-                        });
+            let mut changed = false;
+            for edge in &self.uses {
+                let depth = edge.restricted_to.unwrap_or(0);
+                for (source, known) in modules.resolve(&edge.source, &edge.module) {
+                    let definite = known && !edge.conditional;
+                    if let Some(alias) = &edge.alias {
+                        changed |= modules.insert(&edge.module, alias, source, definite, depth);
+                    } else if let Some(children) = modules.children.get(&source).cloned() {
+                        for (name, paths) in children {
+                            let bound = self.binding(&edge.module, &name, Namespace::Type);
+                            if bound == Some(true) {
+                                continue;
+                            }
+                            for (path, binding) in paths {
+                                if !visible_from(&source, binding.depth, &edge.module) {
+                                    continue;
+                                }
+                                changed |= modules.insert(
+                                    &edge.module,
+                                    &name,
+                                    path,
+                                    definite && binding.definite && bound.is_none(),
+                                    depth.max(binding.depth),
+                                );
+                            }
+                        }
                     }
                 }
             }
-            if self.uses.len() == before {
+            if !changed {
                 break;
             }
         }
+        self.uses
+            .iter()
+            .map(|edge| {
+                if let (Some(_), Some((leaf, parent))) = (&edge.alias, edge.source.split_last()) {
+                    modules
+                        .resolve(parent, &edge.module)
+                        .into_iter()
+                        .map(|(path, known)| (child_path(&path, leaf), known))
+                        .collect()
+                } else {
+                    modules.resolve(&edge.source, &edge.module)
+                }
+            })
+            .collect()
     }
 
-    // Follow named and glob imports backwards. An unconditional route to a
-    // path supersedes any conditional route encountered earlier.
-    fn import_paths(&self, source: &[String], namespace: Namespace) -> BTreeMap<Vec<String>, bool> {
-        let mut todo = vec![(source.to_vec(), true, Vec::new())];
+    // Follow a single leaf backwards through already resolved module prefixes.
+    // An unconditional route supersedes any conditional route encountered earlier.
+    fn import_paths(&self, index: usize, sources: &[ImportPaths]) -> ImportPaths {
+        let importer = &self.uses[index].module;
+        let mut todo: Vec<_> = sources[index].clone().into_iter().collect();
         let mut seen = BTreeMap::new();
-        while let Some((path, definite, prefixes)) = todo.pop() {
+        while let Some((path, definite)) = todo.pop() {
             if seen.get(&path).is_some_and(|&old| old || !definite) {
                 continue;
             }
             seen.insert(path.clone(), definite);
-            for (index, edge) in self.uses.iter().enumerate() {
-                let Some((segment, suffix)) = path
-                    .split_at_checked(edge.module.len())
-                    .filter(|(module, _)| same_path(module, &edge.module))
-                    .and_then(|(_, rest)| rest.split_first())
-                else {
-                    continue;
-                };
-                let prefix = namespace == Namespace::Type || !suffix.is_empty();
-                if edge.type_only && !prefix {
-                    continue;
-                }
-                let mut definite = definite && !edge.conditional;
-                let mut next = match &edge.alias {
-                    Some(alias) if plain_ident(alias) == segment => edge.source.clone(),
-                    Some(_) => continue,
-                    // A local module shadows a glob in the type namespace. At the
-                    // leaf, a type may still coexist with a glob-imported value.
-                    None => {
-                        if prefix && let Some(&bound) = self.types.get(&path[..=edge.module.len()])
-                        {
-                            if bound {
-                                continue;
-                            }
-                            definite = false;
-                        }
-                        child_path(&edge.source, segment)
-                    }
-                };
-                if suffix.is_empty() {
-                    todo.push((next, definite, Vec::new()));
-                    continue;
-                }
-                // `use a::b as a` can grow a path forever without repeating
-                // it in `seen`. Reuse a prefix only after consuming a suffix.
-                if prefixes
-                    .iter()
-                    .any(|&(i, len)| i == index && len <= suffix.len())
+            let Some((leaf, module)) = path.split_last() else {
+                continue;
+            };
+            for (edge, paths) in self.uses.iter().zip(sources) {
+                if edge.type_only
+                    || !same_path(module, &edge.module)
+                    || !visible_from(module, edge.restricted_to.unwrap_or(0), importer)
                 {
                     continue;
                 }
-                next.extend_from_slice(suffix);
-                let mut chain = prefixes.clone();
-                chain.push((index, suffix.len()));
-                todo.push((next, definite, chain));
+                for (source, &known) in paths {
+                    let next = match &edge.alias {
+                        Some(alias) if plain_ident(alias) == leaf => source.clone(),
+                        Some(_) => continue,
+                        None => child_path(source, leaf),
+                    };
+                    todo.push((next, definite && known && !edge.conditional));
+                }
             }
         }
         seen
     }
 
+    fn type_claims(&self) -> (Claims, BTreeMap<Vec<String>, BTreeSet<String>>) {
+        let mut claims = Claims::new();
+        let mut shadows = BTreeMap::new();
+        for ty in &self.declared_types {
+            let depth = ty.restricted_to.unwrap_or(0);
+            for alias in self.aliases(&ty.path, Namespace::Type, Routes::Claims, depth) {
+                let key = path_key(&alias);
+                // `mod u32 {}` does not replace the primitive in a type
+                // position, but `mod core {}` can replace a qualified prefix.
+                if let Some((name, module)) = key.split_last()
+                    && (ty.kind != TypeKind::Module
+                        || matches!(name.as_str(), "core" | "std" | "libc"))
+                {
+                    shadows
+                        .entry(module.to_vec())
+                        .or_insert_with(BTreeSet::new)
+                        .insert(name.clone());
+                }
+                *claims.entry(key).or_default() += 1;
+            }
+        }
+        (claims, shadows)
+    }
+
     // Resolve each public module once, from the crate root outwards. This
     // keeps recursive re-exports finite and prefers the shortest usable path.
-    fn public_modules(&self) -> BTreeMap<Vec<String>, Vec<String>> {
-        let mut claims = BTreeMap::new();
+    fn public_modules(&self, routes: Routes<'_>) -> BTreeMap<Vec<String>, Vec<String>> {
         let mut children = BTreeMap::new();
-        for (source, is_module) in &self.public_types {
-            for alias in self.aliases(source, Namespace::Type, true, &[]) {
-                *claims.entry(path_key(&alias)).or_insert(0) += 1;
-            }
-            if *is_module {
-                for alias in self.aliases(source, Namespace::Type, false, &[]) {
+        for ty in &self.declared_types {
+            if ty.kind == TypeKind::Module && ty.definite && ty.restricted_to.is_none() {
+                for alias in self.aliases(&ty.path, Namespace::Type, routes, 0) {
                     let parent = alias[..alias.len() - 1].to_vec();
                     children
                         .entry(parent)
                         .or_insert_with(Vec::new)
-                        .push((alias, source));
+                        .push((alias, &ty.path));
                 }
             }
         }
@@ -1466,7 +1628,7 @@ impl SynScan {
         let mut queue = std::collections::VecDeque::from([Vec::new()]);
         while let Some(parent) = queue.pop_front() {
             for (alias, source) in children.remove(&parent).into_iter().flatten() {
-                if paths.contains_key(source) || claims[&path_key(&alias)] != 1 {
+                if paths.contains_key(source) {
                     continue;
                 }
                 let path = child_path(&paths[&parent], &alias[alias.len() - 1]);
@@ -1477,53 +1639,146 @@ impl SynScan {
         paths
     }
 
+    fn public_path(
+        &self,
+        path: &[String],
+        modules: &BTreeMap<Vec<String>, Vec<String>>,
+        routes: Routes<'_>,
+    ) -> Option<Vec<String>> {
+        self.aliases(path, Namespace::Value, routes, 0)
+            .into_iter()
+            .filter_map(|alias| {
+                let (leaf, module) = alias.split_last()?;
+                Some(child_path(modules.get(module)?, leaf))
+            })
+            .min_by_key(Vec::len)
+    }
+
+    fn binding(&self, module: &[String], leaf: &str, namespace: Namespace) -> Option<bool> {
+        let bindings = match namespace {
+            Namespace::Type => &self.types,
+            Namespace::Value => &self.values,
+        };
+        bindings.get(&binding_key(module, leaf)).map(|b| b.definite)
+    }
+
+    // A forwarded external glob can compete unless an explicit binding of
+    // this name in this namespace stops it at an intermediate module.
+    fn unresolved_glob(&self, module: &[String], leaf: &str, namespace: Namespace) -> bool {
+        if self.unresolved_globs.is_empty() {
+            return false;
+        }
+        let mut todo = vec![path_key(module)];
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = todo.pop() {
+            if !seen.insert(parent.clone()) || self.binding(&parent, leaf, namespace) == Some(true)
+            {
+                continue;
+            }
+            if self
+                .unresolved_globs
+                .get(&parent)
+                .is_some_and(|&depth| visible_from(&parent, depth, module))
+            {
+                return true;
+            }
+            for edge in &self.uses {
+                if edge.alias.is_none()
+                    && same_path(&edge.module, &parent)
+                    && visible_from(&parent, edge.restricted_to.unwrap_or(0), module)
+                {
+                    todo.push(edge.source.clone());
+                }
+            }
+        }
+        false
+    }
+
     /// Local and re-exported bindings of one declaration, before prefix resolution.
     fn aliases(
         &self,
         path: &[String],
         namespace: Namespace,
-        include_conditional: bool,
-        visible_in: &[String],
+        routes: Routes<'_>,
+        depth: usize,
     ) -> Vec<Vec<String>> {
+        let include_conditional = matches!(routes, Routes::Claims);
         let mut aliases = Vec::new();
-        let mut todo = vec![path.to_vec()];
-        let mut seen = BTreeSet::new();
-        while let Some(path) = todo.pop() {
-            if !seen.insert(path_key(&path)) {
+        let mut todo = vec![(path.to_vec(), depth)];
+        let mut seen = BTreeMap::new();
+        while let Some((path, depth)) = todo.pop() {
+            let key = path_key(&path);
+            // An ambiguous intermediate glob cannot supply a later re-export,
+            // even if the restricted competitor isn't visible that far out.
+            if let Routes::Callable(claims) | Routes::IgnoringUnresolved(claims) = routes
+                && claims.get(&key) != Some(&1)
+            {
                 continue;
+            }
+            if seen.get(&key).is_some_and(|&old| old <= depth) {
+                continue;
+            }
+            if seen.insert(key, depth).is_none() {
+                aliases.push(path.clone());
             }
             let Some((leaf, module)) = path.split_last() else {
                 continue;
             };
             for edge in &self.uses {
-                if (edge.conditional && !include_conditional)
+                if ((edge.conditional || edge.restricted_to.is_some()) && !include_conditional)
                     || (edge.type_only && namespace == Namespace::Value)
-                    || !edge.module.starts_with(visible_in)
+                    || !visible_from(&path, depth, &edge.module)
                 {
                     continue;
                 }
                 let name = match &edge.alias {
                     Some(alias) if same_path(&edge.source, &path) => alias,
                     None if same_path(&edge.source, module) => {
-                        let binding = match namespace {
-                            Namespace::Type => self.types.get(&binding_key(&edge.module, leaf)),
-                            Namespace::Value => self
-                                .bindings
-                                .get(&path_key(&edge.module))
-                                .and_then(|names| names.get(plain_ident(leaf))),
-                        };
-                        if binding.is_some_and(|definite| *definite || !include_conditional) {
+                        let binding = self.binding(&edge.module, leaf, namespace);
+                        if binding.is_some_and(|definite| definite || !include_conditional)
+                            || (matches!(routes, Routes::Callable(_))
+                                && self.unresolved_glob(&edge.module, leaf, namespace))
+                        {
                             continue;
                         }
                         leaf
                     }
                     _ => continue,
                 };
-                todo.push(child_path(&edge.module, name));
+                todo.push((
+                    child_path(&edge.module, name),
+                    depth.max(edge.restricted_to.unwrap_or(0)),
+                ));
             }
-            aliases.push(path);
         }
         aliases
+    }
+}
+
+fn standard_type_import(edge: &Reexport, name: &str) -> bool {
+    let source = edge
+        .source
+        .strip_prefix(path_key(&edge.module).as_slice())
+        .unwrap_or(&edge.source);
+    let Some((original, prefix)) = source.split_last() else {
+        return false;
+    };
+    if plain_ident(original) != plain_ident(name) {
+        return false;
+    }
+    match prefix {
+        [root, part] if matches!(root.as_str(), "std" | "core") => match part.as_str() {
+            "primitive" => true,
+            "ptr" => name == "NonNull",
+            "num" => name.starts_with("NonZero"),
+            "option" => name == "Option",
+            "ffi" => name.starts_with("c_"),
+            _ => false,
+        },
+        [root, os, raw] => root == "std" && os == "os" && raw == "raw",
+        [root] => root == "libc" && matches!(name, "c_char" | "c_void"),
+        [] => matches!(name, "core" | "std" | "libc"),
+        _ => false,
     }
 }
 
@@ -1730,8 +1985,37 @@ fn tokens(t: &impl quote::ToTokens) -> String {
     t.to_token_stream().to_string()
 }
 
+// Check the type paths accepted by the token mapper, including nested
+// pointer, borrow and generic arguments, in the original declaration's scope.
+fn type_shadowed(ty: &syn::Type, shadows: &BTreeSet<String>) -> bool {
+    match ty {
+        syn::Type::Ptr(t) => type_shadowed(&t.elem, shadows),
+        syn::Type::Reference(t) => type_shadowed(&t.elem, shadows),
+        syn::Type::Slice(t) => type_shadowed(&t.elem, shadows),
+        syn::Type::Path(t) => {
+            let segments = &t.path.segments;
+            if segments
+                .first()
+                .is_some_and(|head| shadows.contains(&head.ident.unraw().to_string()))
+            {
+                return true;
+            }
+            segments.iter().any(|segment| {
+                let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+                    return false;
+                };
+                args.args.iter().any(|arg| {
+                    matches!(arg, syn::GenericArgument::Type(inner) if type_shadowed(inner, shadows))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
 fn classify_item_fn(
     f: &syn::ItemFn,
+    shadows: Option<&BTreeSet<String>>,
     crate_safe: &str,
     export_stem: &str,
     callee: String,
@@ -1783,6 +2067,7 @@ fn classify_item_fn(
         return None;
     }
 
+    let shadowed = |ty: &syn::Type| shadows.is_some_and(|names| type_shadowed(ty, names));
     let mut params = Vec::new();
     for (idx, arg) in sig.inputs.iter().enumerate() {
         let syn::FnArg::Typed(pt) = arg else {
@@ -1798,7 +2083,7 @@ fn classify_item_fn(
             syn::Pat::Ident(pi) => pi.ident.to_string(),
             _ => format!("arg{idx}"),
         };
-        if push_param(&mut params, &pname, &tokens(&pt.ty)).is_none() {
+        if shadowed(&pt.ty) || push_param(&mut params, &pname, &tokens(&pt.ty)).is_none() {
             report.skipped_unfriendly += 1;
             return None;
         }
@@ -1808,6 +2093,7 @@ fn classify_item_fn(
         syn::ReturnType::Type(_, t) if matches!(t.as_ref(), syn::Type::Tuple(tuple) if tuple.elems.is_empty()) => {
             Some((FfiType::Void, TypeAdapt::Identity))
         }
+        syn::ReturnType::Type(_, t) if shadowed(t) => None,
         syn::ReturnType::Type(_, t) => parse_ffi_type_adapted(&tokens(t)),
     }) else {
         report.skipped_unfriendly += 1;
@@ -2732,6 +3018,119 @@ pub use values::nested::g as chosen;
     }
 
     #[test]
+    fn scanner_counts_restricted_glob_competitors_only_where_visible() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls {
+    pub fn f(x: u32) -> u32 { x } pub fn constant() {} pub fn local() {}
+    pub fn inherited() {} pub fn outside() {} pub fn explicit() {}
+    pub fn restricted_alias() {} pub fn private_alias() {}
+}
+mod hidden { pub mod api { pub fn g() {} } pub mod other { pub fn h() {} } }
+mod imported { pub const tag: u8 = 0; }
+mod rivals {
+    pub(crate) fn f() {} pub(super) const constant: u8 = 0;
+    fn inherited() {} pub(self) fn local() {} pub(crate) fn explicit() {}
+    pub(crate) use crate::imported::tag as restricted_alias;
+    use crate::imported::tag as private_alias;
+    pub(crate) mod api {} pub(crate) type other = u8;
+    pub(crate) mod secret { pub fn not_public() {} }
+}
+mod outer {
+    pub mod values { pub(in crate::outer) fn outside() {} pub(super) fn blocked() {} }
+    mod inner { pub fn blocked() {} }
+    pub use inner::*;
+    pub use values::*;
+}
+pub use calls::*;
+pub use hidden::*;
+pub use rivals::*;
+pub use outer::*;
+pub use outer::values::*;
+pub use calls::explicit;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_local".into(), "probe::local".into()),
+                ("probe_inherited".into(), "probe::inherited".into()),
+                ("probe_outside".into(), "probe::outside".into()),
+                ("probe_explicit".into(), "probe::explicit".into()),
+                ("probe_private_alias".into(), "probe::private_alias".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn scanner_resolves_only_accessible_prefixes_and_namespaces() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod visible { pub mod values { pub fn keep() {} } pub mod api { pub fn f() {} } }
+mod hidden { mod values { pub fn leaked() {} } }
+mod elsewhere { pub mod values { pub fn leaked_again() {} } pub fn named() {} }
+mod via_alias { use crate::elsewhere::values; }
+mod both { type api = u8; pub fn api() {} use crate::elsewhere::named; pub type named = u8; }
+mod calls { pub fn named(x: u32) -> u32 { x } }
+use hidden::*; use via_alias::*; pub use visible::*; pub use values::*;
+use both::api; pub use calls::*; pub use both::named;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_keep".into(), "probe::keep".into()),
+                ("probe_named".into(), "probe::named".into()),
+                ("probe_api_f".into(), "probe::api::f".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn scanner_checks_constructor_visibility_at_the_named_import() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls {
+    pub fn closed(x: u32) -> u32 { x } pub fn present() {} pub fn open() {}
+    pub fn mixed() {} pub fn outside() {} pub fn renamed() {}
+}
+mod types {
+    pub struct closed(u8); pub struct present(#[cfg(all())] u8);
+    pub struct open(pub u8); pub struct mixed(pub u8, pub(crate) u8);
+    pub struct aliased(u8);
+}
+mod outer { pub mod types { pub struct outside(pub(super) u8); } }
+mod forwarded { pub use super::types::aliased as via; }
+pub use calls::*;
+pub use types::{closed, present, open, mixed};
+pub use outer::types::outside;
+pub use forwarded::via as renamed;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_closed".into(), "probe::closed".into()),
+                ("probe_present".into(), "probe::present".into()),
+                ("probe_outside".into(), "probe::outside".into()),
+                ("probe_renamed".into(), "probe::renamed".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn scanner_only_counts_constructors_visible_to_competing_globs() {
         let report = scan_lib(
             "probe",
@@ -2781,6 +3180,91 @@ pub use calls::explicit;
             ]
         );
         assert_eq!(report.skipped_private, 7);
+    }
+
+    #[test]
+    fn scanner_resolves_conditional_globs_over_real_declarations() {
+        let mut src =
+            String::from("mod calls { pub fn v0() {} pub fn keep() {} } pub use calls::*;");
+        for i in 0..12 {
+            src.push_str(&format!(
+                r#"
+#[cfg(feature = "extra")] mod m{i} {{ pub const v{i}: u8 = 0; }}
+#[cfg(feature = "extra")] pub use m{i}::*;
+"#
+            ));
+        }
+        let report = scan_lib("probe", &[("src/lib.rs", &src)]);
+        assert_eq!(
+            callees(&report),
+            [("probe_keep".into(), "probe::keep".into())]
+        );
+        assert!(report.skipped_unresolved_globs.is_empty());
+    }
+
+    #[test]
+    fn scanner_reports_unresolved_glob_paths_but_keeps_direct_and_named_exports() {
+        for glob in [
+            "pub use std::f32::*;",
+            "use ::std::f32::*;",
+            "use std::f32 as floats; pub use floats::*;",
+            "mod ext { pub use std::f32::*; } pub use ext::*;",
+            "mod ext { pub(crate) use std::f32::*; } pub use ext::*;",
+            "#[cfg(feature = \"extra\")] pub use std::f32::*;",
+        ] {
+            let src = format!(
+                r#"
+mod calls {{
+    pub fn MAX(x: u32) -> u32 {{ x }} pub fn clear() {{}} pub fn named() {{}} pub fn free() {{}}
+    pub mod nested {{ pub fn method() {{}} }}
+}}
+pub use calls::*;
+pub use calls::named;
+pub use calls::free as explicit;
+pub fn direct() {{}}
+pub mod stable {{ pub fn MAX() {{}} }}
+mod unused {{ pub fn hidden() {{}} }}
+{glob}
+"#
+            );
+            let report = scan_lib("probe", &[("src/lib.rs", &src)]);
+            assert_eq!(
+                callees(&report),
+                [
+                    ("probe_named".into(), "probe::named".into()),
+                    ("probe_explicit".into(), "probe::explicit".into()),
+                    ("probe_direct".into(), "probe::direct".into()),
+                    ("probe_stable_MAX".into(), "probe::stable::MAX".into()),
+                ],
+                "{glob}"
+            );
+            assert_eq!(
+                report.skipped_unresolved_globs,
+                ["probe::MAX", "probe::clear", "probe::nested::method"],
+                "{glob}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_stops_external_globs_at_explicit_names_and_private_imports() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+mod calls { pub fn MAX(x: u32) -> u32 { x } }
+mod forwarded { pub use std::f32::*; pub use crate::calls::MAX; }
+mod empty {} mod internal { use ::std::f32::*; }
+pub use empty::*; pub use internal::*; pub use forwarded::*;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [("probe_MAX".into(), "probe::MAX".into())]
+        );
+        assert!(report.skipped_unresolved_globs.is_empty());
     }
 
     #[test]
@@ -2960,6 +3444,55 @@ mod calls {
                 ("probe_module_only".into(), "probe::module_only".into()),
             ]
         );
+    }
+
+    #[test]
+    fn scanner_checks_signature_types_in_the_declaring_module() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+type u32 = u64;
+pub fn input(_: u32) {} pub fn output() -> u32 { 0 }
+pub mod api {
+    type u32 = u64; type u8 = u16;
+    pub fn f(x: u32) -> u32 { x }
+    pub fn wrapped(_: Option<*mut u32>) {} pub fn bytes(_: &[u8]) {}
+}
+mod more { use std::primitive::u64 as u32; pub fn aliased(_: u32) {} }
+mod types { pub type Alias = u64; pub type u32 = u64; }
+mod via_named { use crate::types::Alias as u32; pub fn bad(_: u32) {} }
+mod via_glob { use crate::types::*; pub fn bad(_: u32) {} }
+pub mod parent {
+    use crate::types::Alias as u32;
+    pub mod child { use super::*; pub fn inherited(_: u32) {} }
+}
+mod value_only { fn u32() {} pub fn good(x: u32) -> u32 { x } }
+pub mod valid { mod u32 {} pub fn same(x: u32) -> u32 { x } }
+pub mod normal {
+    use std::primitive::u32; use std::ptr::NonNull;
+    pub fn real(x: u32) -> u32 { x } pub fn ptr(_: NonNull<u32>) {}
+    mod calls { pub fn u32() {} }
+    pub use calls::*;
+}
+pub mod custom { mod core { pub mod ffi { pub type c_uint = u64; } } pub fn qualified(_: core::ffi::c_uint) {} }
+pub use more::aliased; pub use via_named::bad as named; pub use via_glob::bad as glob;
+pub use value_only::good;
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_good".into(), "probe::good".into()),
+                ("probe_valid_same".into(), "probe::valid::same".into()),
+                ("probe_normal_real".into(), "probe::normal::real".into()),
+                ("probe_normal_ptr".into(), "probe::normal::ptr".into()),
+                ("probe_normal_u32".into(), "probe::normal::u32".into()),
+            ]
+        );
+        assert_eq!(report.skipped_unfriendly, 10);
     }
 
     #[test]
