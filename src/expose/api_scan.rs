@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::ext::IdentExt;
+use syn::visit::{self, Visit};
 
 /// Canonical FFI type used across façade + host binders.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -916,8 +917,70 @@ struct SynScan {
     // Restricted types can compete for a name, but only public modules expose descendants.
     declared_types: Vec<DeclaredType>,
     // How far each module's unresolved globs can be forwarded.
+    // Item macros can also contribute unknown public names (depth zero).
     unresolved_globs: BTreeMap<Vec<String>, usize>,
     active: BTreeSet<PathBuf>,
+}
+
+// Block-local definitions can export linker symbols, but must never add
+// module bindings or callable Rust paths to the API walk.
+struct LinkerSymbols<'a> {
+    names: &'a mut std::collections::HashSet<String>,
+    disabled: bool,
+}
+
+impl LinkerSymbols<'_> {
+    fn record(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
+        if !self.disabled && !attrs.is_empty() {
+            self.names
+                .extend(linker_names(attrs, &ident.unraw().to_string(), true));
+        }
+    }
+}
+
+// Syn visits attributes before children. Keep a disabled cfg local to its
+// owner: skip its descendants, then resume at the next sibling.
+macro_rules! cfg_scopes {
+    ($($method:ident: $node:ident),* $(,)?) => {
+        $(
+            fn $method(&mut self, node: &syn::$node) {
+                if !self.disabled {
+                    visit::$method(self, node);
+                    self.disabled = false;
+                }
+            }
+        )*
+    };
+}
+
+impl Visit<'_> for LinkerSymbols<'_> {
+    cfg_scopes! {
+        visit_item: Item, visit_impl_item: ImplItem, visit_trait_item: TraitItem,
+        visit_foreign_item: ForeignItem, visit_stmt: Stmt, visit_expr: Expr,
+        visit_variant: Variant, visit_field: Field, visit_field_value: FieldValue,
+        visit_arm: Arm, visit_pat: Pat, visit_field_pat: FieldPat, visit_pat_rest: PatRest,
+        visit_generic_param: GenericParam, visit_fn_arg: FnArg, visit_variadic: Variadic,
+        visit_bare_fn_arg: BareFnArg, visit_bare_variadic: BareVariadic,
+    }
+
+    fn visit_attribute(&mut self, attr: &syn::Attribute) {
+        self.disabled |= cfg_disabled(std::slice::from_ref(attr));
+    }
+
+    fn visit_item_fn(&mut self, f: &syn::ItemFn) {
+        visit::visit_item_fn(self, f);
+        self.record(&f.attrs, &f.sig.ident);
+    }
+
+    fn visit_item_static(&mut self, s: &syn::ItemStatic) {
+        visit::visit_item_static(self, s);
+        self.record(&s.attrs, &s.ident);
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &syn::ImplItemFn) {
+        visit::visit_impl_item_fn(self, f);
+        self.record(&f.attrs, &f.sig.ident);
+    }
 }
 
 #[derive(Clone)]
@@ -996,6 +1059,13 @@ impl SynScan {
         let result = match syn::parse_file(&text) {
             Ok(f) if !cfg_disabled(&f.attrs) => {
                 let scope = scope.nested(true, &f.attrs);
+                if text.contains("no_mangle") || text.contains("export_name") {
+                    LinkerSymbols {
+                        names: &mut self.report.upstream_symbols,
+                        disabled: false,
+                    }
+                    .visit_file(&f);
+                }
                 self.walk_items(&f.items, module, scope, dir, path.parent().unwrap_or(dir));
                 Some(scope)
             }
@@ -1083,16 +1153,6 @@ impl SynScan {
         });
     }
 
-    fn record_symbol(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
-        if !attrs.is_empty() && !cfg_disabled(attrs) {
-            self.report.upstream_symbols.extend(linker_names(
-                attrs,
-                &ident.unraw().to_string(),
-                true,
-            ));
-        }
-    }
-
     fn walk_items(
         &mut self,
         items: &[syn::Item],
@@ -1130,8 +1190,12 @@ impl SynScan {
                 syn::Item::Use(u) if !cfg_disabled(&u.attrs) => {
                     self.collect_use_tree(&u.tree, module, Vec::new(), u, !definite(&u.attrs));
                 }
+                syn::Item::Macro(m) if m.ident.is_none() && !cfg_disabled(&m.attrs) => {
+                    // An invocation, unlike a macro_rules! definition, can add
+                    // public names in either namespace to this module's globs.
+                    self.unresolved_globs.insert(path_key(module), 0);
+                }
                 syn::Item::Fn(f) if !cfg_disabled(&f.attrs) => {
-                    self.record_symbol(&f.attrs, &f.sig.ident);
                     if !is_public(&f.vis) || !definite(&f.attrs) {
                         self.bind_other_value(module, &f.sig.ident, depth(&f.vis), &f.attrs, scope);
                         continue;
@@ -1152,7 +1216,6 @@ impl SynScan {
                     self.bind_other_value(module, &c.ident, depth(&c.vis), &c.attrs, scope);
                 }
                 syn::Item::Static(s) => {
-                    self.record_symbol(&s.attrs, &s.ident);
                     self.bind_other_value(module, &s.ident, depth(&s.vis), &s.attrs, scope);
                 }
                 syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
@@ -1217,20 +1280,19 @@ impl SynScan {
                                 block_scope != Scope::Conditional && !has_cfg(&t.attrs),
                                 TypeKind::Other,
                             ),
+                            syn::ForeignItem::Macro(m) if !cfg_disabled(&m.attrs) => {
+                                self.unresolved_globs.insert(path_key(module), 0);
+                            }
                             _ => {}
                         }
                     }
                 }
                 syn::Item::Impl(imp) => {
-                    let enabled = !cfg_disabled(&imp.attrs);
                     for item in &imp.items {
-                        if let syn::ImplItem::Fn(m) = item {
-                            if enabled {
-                                self.record_symbol(&m.attrs, &m.sig.ident);
-                            }
-                            if is_public(&m.vis) {
-                                self.report.skipped_impl_methods += 1;
-                            }
+                        if let syn::ImplItem::Fn(m) = item
+                            && is_public(&m.vis)
+                        {
+                            self.report.skipped_impl_methods += 1;
                         }
                     }
                 }
@@ -1435,25 +1497,12 @@ impl SynScan {
                 && !edge.type_only
                 && glob_targets.contains(&path_key(&edge.module))
             {
-                let mut ty = (sources[index].is_empty() && standard_type_import(edge, alias))
-                    .then_some(true);
-                for (path, definite) in self.import_paths(index, &sources, Namespace::Type) {
-                    if let Some(binding) = self.types.get(&path)
-                        && visible_from(&path, binding.depth, &edge.module)
-                    {
-                        *ty.get_or_insert(false) |= binding.definite && definite;
-                    }
-                }
-                let mut value = None;
-                for (path, definite) in self.import_paths(index, &sources, Namespace::Value) {
-                    // A named struct import only brings in its constructor if
-                    // the importing module can see all of its fields.
-                    if let Some(binding) = self.values.get(&path)
-                        && visible_from(&path, binding.depth, &edge.module)
-                    {
-                        *value.get_or_insert(false) |= binding.definite && definite;
-                    }
-                }
+                let ty = if sources[index].is_empty() && standard_type_import(edge, alias) {
+                    Some(true)
+                } else {
+                    self.imported_binding(index, &sources, Namespace::Type)
+                };
+                let value = self.imported_binding(index, &sources, Namespace::Value);
                 // A merely possible value does not rule out a type in other builds.
                 if ty.is_some() || value != Some(true) {
                     types.push((
@@ -1564,13 +1613,18 @@ impl SynScan {
 
     // Follow a single leaf backwards through already resolved module prefixes.
     // An unconditional route supersedes any conditional route encountered earlier.
-    fn import_paths(
+    fn imported_binding(
         &self,
         index: usize,
         sources: &[ImportPaths],
         namespace: Namespace,
-    ) -> ImportPaths {
+    ) -> Option<bool> {
         let importer = &self.uses[index].module;
+        let bindings = match namespace {
+            Namespace::Type => &self.types,
+            Namespace::Value => &self.values,
+        };
+        let mut result = None;
         let mut todo: Vec<_> = sources[index].clone().into_iter().collect();
         let mut seen = BTreeMap::new();
         while let Some((path, definite)) = todo.pop() {
@@ -1581,9 +1635,30 @@ impl SynScan {
             let Some((leaf, module)) = path.split_last() else {
                 continue;
             };
+            // A named struct import only brings in its constructor if
+            // the importing module can see all of its fields.
+            let binding = bindings.get(&path);
+            if let Some(binding) = binding
+                && visible_from(&path, binding.depth, importer)
+            {
+                if definite && binding.definite {
+                    return Some(true);
+                }
+                result = Some(false);
+            }
             // A private item still shadows a glob locally, even when the
             // downstream importer can only see the other namespace.
-            let bound = self.binding(module, leaf, namespace);
+            let bound = binding.map(|b| b.definite);
+            // A named import of a known type can also bring a macro-generated
+            // value into competition with a glob, and vice versa.
+            if bound != Some(true)
+                && self
+                    .unresolved_globs
+                    .get(module)
+                    .is_some_and(|&depth| visible_from(module, depth, importer))
+            {
+                result = Some(false);
+            }
             for (edge, paths) in self.uses.iter().zip(sources) {
                 if (edge.type_only && namespace == Namespace::Value)
                     || !same_path(module, &edge.module)
@@ -1602,7 +1677,7 @@ impl SynScan {
                 }
             }
         }
-        seen
+        result
     }
 
     fn type_claims(&self) -> (Claims, BTreeMap<Vec<String>, BTreeSet<String>>) {
@@ -2753,6 +2828,96 @@ pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
     }
 
     #[test]
+    fn scanner_reserves_block_local_symbols_without_exposing_local_items() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+pub static CALLBACK: extern "C" fn() -> u8 = {
+    #[no_mangle] pub extern "C" fn probe_api_f() -> u8 { 7 }
+    probe_api_f
+};
+const OTHER: extern "C" fn() -> u8 = {
+    #[unsafe(export_name = "probe_api_g")] extern "C" fn other() -> u8 { 8 }
+    other
+};
+struct S;
+impl S {
+    fn read() -> u8 {
+        #[cfg_attr(all(), unsafe(export_name = "probe_api_h"))] static DATA: u8 = 9;
+        DATA
+    }
+}
+#[cfg(any())] const DISABLED: () = { #[no_mangle] fn probe_api_keep() {} };
+pub mod api {
+    pub fn f() -> u8 { (crate::CALLBACK)() }
+    pub fn g() -> u8 { (crate::OTHER)() }
+    pub fn h() -> u8 { crate::S::read() }
+    pub fn i() -> u8 {
+        let value = Some({ #[unsafe(no_mangle)] static probe_api_i: u8 = 10; probe_api_i });
+        value.unwrap()
+    }
+    pub fn keep() {
+        #[cfg(any())] #[no_mangle] fn probe_api_keep() {}
+        macro_rules! unused { () => { #[no_mangle] fn probe_api_keep() {} }; }
+    }
+}
+"#,
+            )],
+        );
+        assert_eq!(
+            report.upstream_symbols,
+            std::collections::HashSet::from(
+                ["probe_api_f", "probe_api_g", "probe_api_h", "probe_api_i"].map(String::from)
+            )
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_api_f_2".into(), "probe::api::f".into()),
+                ("probe_api_g_2".into(), "probe::api::g".into()),
+                ("probe_api_h_2".into(), "probe::api::h".into()),
+                ("probe_api_i_2".into(), "probe::api::i".into()),
+                ("probe_api_keep".into(), "probe::api::keep".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn scanner_reserves_symbols_in_array_lengths_and_enum_discriminants() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+#[cfg(any())] mod off { #[no_mangle] fn disabled_module() {} }
+enum Code {
+    #[cfg_attr(all(), cfg(any()))] Off = { #[no_mangle] fn disabled_variant() {} 0 },
+    On = { #[unsafe(export_name = "probe_code")] static VALUE: u8 = 1; 1 },
+}
+fn helper(#[cfg(any())] _: [u8; { #[no_mangle] fn disabled_arg() {} 0 }]) {
+    #[cfg(any())] { #[no_mangle] fn disabled_block() {} }
+    let _: [u8; { #[no_mangle] pub extern "C" fn probe_length() {} 0 }] = [];
+}
+pub fn code() {} pub fn length() {}
+"#,
+            )],
+        );
+        assert_eq!(
+            report.upstream_symbols,
+            std::collections::HashSet::from(["probe_code", "probe_length"].map(String::from))
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_code_2".into(), "probe::code".into()),
+                ("probe_length_2".into(), "probe::length".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn scanner_keeps_raw_callees_but_normalizes_wrapper_names_before_collisions() {
         let report = scan_lib(
             "probe",
@@ -2922,6 +3087,8 @@ pub use imp::*;
             &[(
                 "src/lib.rs",
                 r#"
+macro_rules! make { () => { pub const f: u8 = 0; }; }
+#[cfg(any())] make!();
 mod calls { pub fn f(x: u32) -> u32 { x } pub fn g() {} pub fn h() {} }
 #[cfg(any())] fn f() {}
 #[cfg_attr(all(), cfg(any()))] fn f() {}
@@ -3274,6 +3441,8 @@ pub use calls::explicit;
             "mod ext { pub use std::f32::*; } pub use ext::*;",
             "mod ext { pub(crate) use std::f32::*; } pub use ext::*;",
             "#[cfg(feature = \"extra\")] pub use std::f32::*;",
+            r#"macro_rules! decl { () => { pub static MAX: u32; }; }
+               mod ext { extern "C" { decl!(); } } pub use ext::*;"#,
         ] {
             let src = format!(
                 r#"
@@ -3307,6 +3476,47 @@ mod unused {{ pub fn hidden() {{}} }}
                 "{glob}"
             );
         }
+    }
+
+    #[test]
+    fn scanner_treats_item_macros_as_unknown_glob_competitors() {
+        let report = scan_lib(
+            "probe",
+            &[(
+                "src/lib.rs",
+                r#"
+macro_rules! make { () => { pub const f: u8 = 0; }; }
+mod calls {
+    pub fn f(x: u32) -> u32 { x } pub fn named() {}
+    pub mod nested { pub fn method() {} }
+}
+mod rivals { make!(); pub type f = u8; pub fn known() {} }
+pub use calls::*;
+pub use rivals::*;
+pub use calls::named;
+pub fn direct() {}
+pub mod stable { pub fn f() {} }
+pub mod named_type {
+    mod local { pub fn f() {} }
+    pub use local::*;
+    pub use crate::rivals::f;
+}
+"#,
+            )],
+        );
+        assert_eq!(
+            callees(&report),
+            [
+                ("probe_named".into(), "probe::named".into()),
+                ("probe_known".into(), "probe::known".into()),
+                ("probe_direct".into(), "probe::direct".into()),
+                ("probe_stable_f".into(), "probe::stable::f".into()),
+            ]
+        );
+        assert_eq!(
+            report.skipped_unresolved_globs,
+            ["probe::f", "probe::nested::method"]
+        );
     }
 
     #[test]
