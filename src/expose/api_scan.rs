@@ -670,7 +670,6 @@ fn push_param(out: &mut Vec<Param>, name: &str, ty_raw: &str) -> Option<()> {
 /// methods, `extern` import blocks, and macro bodies as callable exports.
 pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
     let (lib, bare_imports) = lib_entry(crate_root);
-    let absolute_from_root = matches!(bare_imports, BareImports::CrateRoot);
     let mut scan = SynScan {
         report: ScanReport {
             source_root: Some(crate_root.to_path_buf()),
@@ -686,7 +685,7 @@ pub fn scan_crate_sources(crate_root: &Path, package_name: &str) -> ScanReport {
         declared_types: Vec::new(),
         unresolved_globs: BTreeMap::new(),
         macros: MacroLinkage {
-            absolute_from_root,
+            bare_imports,
             ..Default::default()
         },
         active: BTreeSet::new(),
@@ -888,10 +887,48 @@ fn bind(bindings: &mut Bindings, path: Vec<String>, definite: bool, depth: usize
     changed
 }
 
+#[derive(Clone, Copy, Default)]
 enum BareImports {
     CrateRoot,
     CurrentModule,
+    #[default]
     Unknown,
+}
+
+impl BareImports {
+    // Resolve each branch of a group separately: `use {a::f, self::b::g}`
+    // has two different starting points in Rust 2015.
+    fn source(
+        self,
+        module: &[String],
+        item: &syn::ItemUse,
+        path: &[String],
+    ) -> Option<Vec<String>> {
+        // Since 2018, a leading `::` names an external crate.
+        if item.leading_colon.is_some() && !matches!(self, Self::CrateRoot) {
+            return None;
+        }
+        let mut source = match path.first().map(String::as_str) {
+            Some("self" | "super") => path_key(module),
+            Some("crate") => Vec::new(),
+            _ if module.is_empty() => Vec::new(),
+            _ => match self {
+                Self::CrateRoot => Vec::new(),
+                Self::CurrentModule => path_key(module),
+                Self::Unknown => return None,
+            },
+        };
+        for segment in path {
+            match segment.as_str() {
+                "self" | "crate" => {}
+                "super" => {
+                    source.pop()?;
+                }
+                _ => source.push(plain_ident(segment).to_owned()),
+            }
+        }
+        Some(source)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1138,6 +1175,14 @@ struct MacroCall {
     parent: Option<usize>,
 }
 
+// A generated import can expose an existing rule. Remember which bindings
+// this particular call already checked, including calls inside opaque tokens.
+struct MacroLookup {
+    site: usize,
+    nested: Option<Vec<String>>,
+    checked: Vec<usize>,
+}
+
 #[derive(Default)]
 struct MacroLinkage {
     // A call sees the textual bindings at its location, not later definitions
@@ -1148,11 +1193,21 @@ struct MacroLinkage {
     // Bare imports can also refer to a rule introduced by an earlier invocation.
     textual_imports: Vec<(String, Vec<String>, MacroScope)>,
     modules: ModuleIndex,
-    absolute_from_root: bool,
+    bare_imports: BareImports,
     invocations: Vec<MacroCall>,
 }
 
 impl MacroLinkage {
+    fn lookup(&self, site: usize, nested: Option<Vec<String>>) -> MacroLookup {
+        let call = &self.invocations[site];
+        let path = nested.as_deref().unwrap_or(&call.path);
+        MacroLookup {
+            site,
+            checked: self.resolve(&call.scope, &call.module, path),
+            nested,
+        }
+    }
+
     fn resolve(&self, scope: &MacroScope, module: &[String], path: &[String]) -> Vec<usize> {
         let mut found = Vec::new();
         if let [name] = path {
@@ -1190,7 +1245,7 @@ impl MacroLinkage {
         for segment in path {
             match segment.as_str() {
                 // In 2018 and later, `::name` starts in the extern prelude.
-                "::" if !self.absolute_from_root => return,
+                "::" if !matches!(self.bare_imports, BareImports::CrateRoot) => return,
                 "::" | "crate" => key.clear(),
                 "self" => {}
                 "super" => {
@@ -1267,23 +1322,25 @@ impl MacroLinkage {
         }
         self.resolve_imports(uses, sources);
         let mut generated = BTreeMap::new();
+        let mut generated_uses = Vec::new();
+        let mut calls = Vec::new();
         let mut opaque_calls = Vec::new();
         for root in 0..self.invocations.len() {
             let name = self.invocations[root].path.last().unwrap().clone();
             let mut pending = vec![root];
             let mut seen = BTreeSet::new();
             while let Some(site) = pending.pop() {
-                let call = &self.invocations[site];
-                let ids = self.resolve(&call.scope, &call.module, &call.path);
-                if ids.is_empty() {
+                let lookup = self.lookup(site, None);
+                if lookup.checked.is_empty() {
+                    calls.push(lookup);
                     if !self.reserve_opaque(site, None, prefix, report, &mut opaque_calls) {
                         report.unresolved_linker_macro = Some(name);
                         return;
                     }
                     continue;
                 }
-                let call = call.clone();
-                for id in ids {
+                let call = self.invocations[site].clone();
+                for &id in &lookup.checked {
                     if !seen.insert((
                         id,
                         call.scope.clone(),
@@ -1300,7 +1357,9 @@ impl MacroLinkage {
                     // fresh bindings each time. Bound structural expansion too.
                     let parsed = seen.len() <= 128
                         && macro_output(self.rules[id].body.clone(), call.args.clone())
-                            .is_some_and(|body| call.visit_output(body, self, report));
+                            .is_some_and(|body| {
+                                call.visit_output(body, self, report, Some(&mut generated_uses))
+                            });
                     pending.extend(first_call..self.invocations.len());
                     let mut child = self.scope.last_call;
                     while let Some(index) = child.filter(|&i| i >= first_call) {
@@ -1330,9 +1389,10 @@ impl MacroLinkage {
                         return;
                     }
                 }
+                calls.push(lookup);
             }
         }
-        if generated.is_empty() {
+        if generated.is_empty() && (generated_uses.is_empty() || self.exported.is_empty()) {
             return;
         }
         for (name, dest, scope) in &self.textual_imports {
@@ -1345,21 +1405,28 @@ impl MacroLinkage {
         }
         if !self.exported.is_empty() {
             // An import may have lacked a real parent until the generator ran.
+            let uses = if generated_uses.is_empty() {
+                uses
+            } else {
+                generated_uses.extend_from_slice(uses);
+                &generated_uses
+            };
             let sources = SynScan::resolve_sources(&mut self.modules, uses, types);
             self.resolve_imports(uses, &sources);
         }
         // A nested call inside opaque tokens inherits its caller's scope, not
         // its arguments. Without a known argument list, consider every arm.
-        let direct = self
-            .invocations
-            .iter()
-            .map(|call| (call, call.path.as_slice(), Some(&call.args)));
-        let nested = opaque_calls
-            .iter()
-            .map(|(site, path)| (&self.invocations[*site], path.as_slice(), None));
-        for (call, path, args) in direct.chain(nested) {
+        for lookup in calls.into_iter().chain(opaque_calls) {
+            let call = &self.invocations[lookup.site];
+            let path = lookup.nested.as_deref().unwrap_or(&call.path);
+            let args = lookup.nested.is_none().then_some(&call.args);
             let resolved = self.resolve(&call.scope, &call.module, path);
-            for (&id, &(site, root)) in &generated {
+            let origin = (None, lookup.site);
+            let newly_imported = resolved
+                .iter()
+                .filter(|&id| !generated.contains_key(id) && !lookup.checked.contains(id))
+                .map(|id| (id, &origin));
+            for (&id, &(site, root)) in generated.iter().chain(newly_imported) {
                 let rule = &self.rules[id];
                 if !resolved.contains(&id) {
                     let (Some(site), [name]) = (site, path) else {
@@ -1397,7 +1464,7 @@ impl MacroLinkage {
                 if let Some(body) = output {
                     let mut local = Self::default();
                     let mut symbols = ScanReport::default();
-                    if call.visit_output(body, &mut local, &mut symbols)
+                    if call.visit_output(body, &mut local, &mut symbols, None)
                         && symbols.unresolved_linker_macro.is_none()
                         && symbols.upstream_symbols.is_empty()
                         && local.invocations.is_empty()
@@ -1449,7 +1516,7 @@ impl MacroLinkage {
         rule: Option<usize>,
         prefix: &str,
         report: &mut ScanReport,
-        opaque_calls: &mut Vec<(usize, Vec<String>)>,
+        opaque_calls: &mut Vec<MacroLookup>,
     ) -> bool {
         let call = &self.invocations[site];
         let mut tokens = MacroTokens::default();
@@ -1467,18 +1534,22 @@ impl MacroLinkage {
                 // A callback passed as an identifier can invoke a generated rule.
                 let mut args = MacroTokens::default();
                 args.collect(call.args.clone(), "");
-                opaque_calls.extend(args.identifiers.into_iter().map(|name| (site, vec![name])));
+                opaque_calls.extend(
+                    args.identifiers
+                        .into_iter()
+                        .map(|name| self.lookup(site, Some(vec![name]))),
+                );
             }
         }
         while let Some(callee) = tokens.calls.pop_first() {
-            let ids = self.resolve(&call.scope, &call.module, &callee);
-            opaque_calls.push((site, callee));
-            tokens.computed |= ids.is_empty();
-            for id in ids {
+            let lookup = self.lookup(site, Some(callee));
+            tokens.computed |= lookup.checked.is_empty();
+            for &id in &lookup.checked {
                 if seen.insert(id) {
                     tokens.collect(self.rules[id].body.clone(), prefix);
                 }
             }
+            opaque_calls.push(lookup);
         }
         if tokens.computed && (tokens.no_mangle || tokens.export_name || named_item) {
             return false;
@@ -1498,6 +1569,7 @@ impl MacroLinkage {
 struct LinkerSymbols<'a> {
     report: &'a mut ScanReport,
     macros: &'a mut MacroLinkage,
+    generated_uses: Option<&'a mut Vec<Reexport>>,
     module: Vec<String>,
     disabled: bool,
 }
@@ -1508,10 +1580,12 @@ impl MacroCall {
         body: TokenStream,
         macros: &mut MacroLinkage,
         report: &mut ScanReport,
+        generated_uses: Option<&mut Vec<Reexport>>,
     ) -> bool {
         let mut visitor = LinkerSymbols {
             report,
             macros,
+            generated_uses,
             module: self.module.clone(),
             disabled: false,
         };
@@ -1636,20 +1710,19 @@ impl Visit<'_> for LinkerSymbols<'_> {
     }
 
     fn visit_item_use(&mut self, item: &syn::ItemUse) {
-        if self.disabled
-            || self.macros.scope.in_block
-            || item.leading_colon.is_some()
-            || cfg_disabled(&item.attrs)
-        {
+        if self.disabled || self.macros.scope.in_block || cfg_disabled(&item.attrs) {
             return;
         }
         // `pub(crate) use local as alias` turns a textual macro into a
         // path-based binding. Capture the definition visible at the use,
         // including when the import itself is generated.
         SynScan::for_each_use(&item.tree, Vec::new(), &mut |path, alias, type_only| {
-            if !type_only && let ([source], Some(name)) = (path.as_slice(), alias) {
+            if item.leading_colon.is_none()
+                && !type_only
+                && let ([source], Some(name)) = (path.as_slice(), &alias)
+            {
                 let source = plain_ident(source).to_owned();
-                let dest = binding_key(&self.module, &name);
+                let dest = binding_key(&self.module, name);
                 let ids = self.macros.resolve(
                     &self.macros.scope,
                     &self.module,
@@ -1667,6 +1740,21 @@ impl Visit<'_> for LinkerSymbols<'_> {
                         .textual_imports
                         .push((source, dest, self.macros.scope.clone()));
                 }
+            }
+            // Expansion imports take part in macro lookup only, never in the
+            // source walk that discovers callable Rust paths.
+            if let Some(uses) = &mut self.generated_uses
+                && let Some(source) = self.macros.bare_imports.source(&self.module, item, &path)
+            {
+                uses.push(Reexport {
+                    source,
+                    module: self.module.clone(),
+                    restricted_to: (!is_public(&item.vis))
+                        .then(|| visibility_depth(&item.vis, self.module.len())),
+                    conditional: cfg_may_disable(&item.attrs),
+                    type_only,
+                    alias,
+                });
             }
         });
     }
@@ -1922,6 +2010,7 @@ impl SynScan {
                 LinkerSymbols {
                     report: &mut self.report,
                     macros: &mut self.macros,
+                    generated_uses: None,
                     module: module.to_vec(),
                     disabled: false,
                 }
@@ -2186,40 +2275,13 @@ impl SynScan {
             type_only,
             alias,
         };
-        // Since 2018, a leading `::` names an external crate.
-        if item.leading_colon.is_some() && !matches!(self.bare_imports, BareImports::CrateRoot) {
-            self.bind_unresolved(&import(prefix));
-            return;
-        }
         // A private glob can supply the module prefix of a public re-export.
         // Keep it for resolution and local claims, not as a callable edge.
-        // Resolve each branch of a group separately: `use {a::f, self::b::g}`
-        // has two different starting points in Rust 2015.
-        let mut source = match prefix.first().map(String::as_str) {
-            Some("self" | "super") => module.to_vec(),
-            Some("crate") => Vec::new(),
-            _ if module.is_empty() => Vec::new(),
-            _ => match self.bare_imports {
-                BareImports::CrateRoot => Vec::new(),
-                BareImports::CurrentModule => module.to_vec(),
-                BareImports::Unknown => {
-                    self.bind_unresolved(&import(prefix));
-                    return;
-                }
-            },
-        };
-        for segment in prefix {
-            match segment.as_str() {
-                "self" | "crate" => {}
-                "super" => {
-                    if source.pop().is_none() {
-                        return;
-                    }
-                }
-                _ => source.push(segment),
-            }
+        if let Some(source) = self.bare_imports.source(module, item, &prefix) {
+            self.uses.push(import(source));
+        } else {
+            self.bind_unresolved(&import(prefix));
         }
-        self.uses.push(import(path_key(&source)));
     }
 
     fn resolve_imports_and_macros(&mut self) {
@@ -3772,6 +3834,8 @@ macro_rules! define { () => {
         macro_rules! emit { () => { #[no_mangle] pub static probe_api_f: u8 = 7; }; }
         pub(crate) use emit;
     }
+    use self::inner as source;
+    use self::inner::{self as grouped, emit as invoke};
 }; }
 define!();
 "#;
@@ -3784,8 +3848,12 @@ pub mod api {
             "inner::emit!();",
             "self::inner::emit!();",
             "crate::inner::emit!();",
-            "use inner as source; source::emit!();",
+            "use inner as imported; imported::emit!();",
             "use inner::emit as run; run!();",
+            "source::emit!();",
+            "grouped::emit!();",
+            "invoke!();",
+            "use source::emit as run; run!();",
         ] {
             let source = format!("{define}\n{usage}\n{api}");
             let report = scan_lib("probe", &[("src/lib.rs", &source)]);
@@ -3799,6 +3867,49 @@ pub mod api {
     }
 
     #[test]
+    fn scanner_limits_generated_imports_to_macro_lookup() {
+        let define = r#"
+mod hidden { pub fn leak() {} }
+mod inner {
+    macro_rules! emit { () => { #[no_mangle] pub static probe_f: u8 = 7; }; }
+    pub(crate) use emit;
+}
+mod other {
+    macro_rules! emit { () => {}; }
+    pub(crate) use emit;
+}
+use other::emit as quiet;
+macro_rules! define { () => {
+    use self::inner::{self as source, emit as run};
+    #[cfg(any())] use self::inner::emit as quiet;
+    pub use self::hidden::leak;
+}; }
+define!();
+pub fn f() {}
+"#;
+        for usage in ["source::emit!();", "run!();"] {
+            let source = format!("{define}\n{usage}");
+            let report = scan_lib("probe", &[("src/lib.rs", &source)]);
+            assert!(report.unresolved_linker_macro.is_some(), "{usage}");
+            assert!(report.exports.is_empty(), "{usage}");
+        }
+        for (usage, symbol) in [
+            ("", "probe_f"),
+            ("quiet!();", "probe_f"),
+            ("inner::emit!();", "probe_f_2"),
+        ] {
+            let source = format!("{define}\n{usage}");
+            let report = scan_lib("probe", &[("src/lib.rs", &source)]);
+            assert!(report.unresolved_linker_macro.is_none(), "{usage}");
+            assert_eq!(
+                callees(&report),
+                [(symbol.into(), "probe::f".into())],
+                "{usage}"
+            );
+        }
+    }
+
+    #[test]
     fn scanner_distinguishes_generated_exports_from_same_named_macros() {
         let define = r#"
 macro_rules! line { () => { 1u32 }; }
@@ -3807,6 +3918,7 @@ macro_rules! define { () => {
         macro_rules! line { () => {{ #[no_mangle] static probe_api_f: u32 = 7; probe_api_f }}; }
         pub(crate) use line;
     }
+    use self::std as source;
 }; }
 pub mod api {
     define!();
@@ -3818,8 +3930,10 @@ pub mod api {
         for (body, collision) in [
             ("self::std::line!()", true),
             ("::std::dbg!(self::std::line!())", true),
+            ("::std::dbg!(source::line!())", true),
             ("line!()", false),
             ("other::line!()", false),
+            ("::std::dbg!(other::line!())", false),
             ("::std::line!()", false),
             ("::std::dbg!(::std::line!())", false),
         ] {
