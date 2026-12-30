@@ -183,6 +183,20 @@ pub fn ensure_shim(
     }
 
     std::fs::create_dir_all(dir.join("src")).with_context(|| format!("mkdir {}", dir.display()))?;
+    // A fresh staging directory must not turn sync into a dependency update.
+    // Let Cargo revise the existing resolution only if the manifest requires it.
+    let staged_lock = dir.join("Cargo.lock");
+    if dir != shim && !staged_lock.try_exists()? {
+        let lock = shim.join("Cargo.lock");
+        if shim.is_symlink() || lock.is_symlink() {
+            bail!("cannot stage a symlinked façade lock: {}", lock.display());
+        }
+        match crate::manifest::lock::read(&lock) {
+            Ok(contents) => std::fs::write(staged_lock, contents)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read {}", lock.display())),
+        }
+    }
 
     let lib_name = format!("{}_ffi", crate_ident(name));
 

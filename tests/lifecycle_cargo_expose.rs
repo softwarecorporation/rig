@@ -57,6 +57,21 @@ fn add_sync_remove_cargo_facade_on_c_host() {
         dylib.display()
     );
 
+    // If sync drops the existing lock, Cargo silently resolves afresh instead
+    // of reporting that it cannot read this newer lockfile format.
+    let lock = dir.path().join(".rig/shims/sha2/Cargo.lock");
+    let original = fs::read(&lock).unwrap();
+    let unsupported = "version = 999\n";
+    fs::write(&lock, unsupported).unwrap();
+    rig()
+        .current_dir(dir.path())
+        .arg("sync")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cargo.lock"));
+    assert_eq!(fs::read_to_string(&lock).unwrap(), unsupported);
+    fs::write(&lock, &original).unwrap();
+
     // sync is idempotent
     rig()
         .current_dir(dir.path())
@@ -64,6 +79,7 @@ fn add_sync_remove_cargo_facade_on_c_host() {
         .assert()
         .success()
         .stdout(predicate::str::contains("synced"));
+    assert_eq!(fs::read(&lock).unwrap(), original);
 
     // remove cleans expose + shim
     rig()
