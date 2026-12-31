@@ -1239,17 +1239,19 @@ struct MacroImport {
     // None is a glob, which may supply any bare macro not bound by name.
     alias: Option<String>,
     target: Vec<String>,
+    source: Option<Vec<String>>,
     conditional: bool,
 }
 
-impl MacroImport {
-    fn from_use(
+impl LinkerSymbols<'_> {
+    fn macro_import(
+        &self,
         item: &syn::ItemUse,
         path: &[String],
         alias: Option<&str>,
         type_only: bool,
         conditional: bool,
-    ) -> Option<Self> {
+    ) -> Option<MacroImport> {
         let alias = alias.map(plain_ident);
         // A grouped `self` cannot import a macro, but can rename its crate.
         if type_only && !matches!(alias, Some("std" | "core")) {
@@ -1259,9 +1261,20 @@ impl MacroImport {
         if item.leading_colon.is_some() {
             target.insert(0, "::".into());
         }
-        Some(Self {
+        // A block can supply its own module or alias for a relative prefix.
+        let source = if self.macros.scope.in_block
+            && !matches!(
+                path.first().map(String::as_str),
+                Some("crate" | "self" | "super")
+            ) {
+            None
+        } else {
+            self.macros.bare_imports.source(&self.module, item, path)
+        };
+        Some(MacroImport {
             alias: alias.map(str::to_owned),
             target,
+            source,
             conditional,
         })
     }
@@ -1315,6 +1328,10 @@ struct MacroLinkage {
     textual_imports: Vec<(String, Vec<String>, MacroScope)>,
     // Unlike textual bindings, module imports apply even before their declaration.
     module_imports: BTreeMap<Vec<String>, Vec<MacroImport>>,
+    // `#[macro_use] extern crate` adds names to the whole crate's prelude.
+    // None imports every exported macro from an unscanned dependency.
+    macro_prelude: BTreeSet<Option<String>>,
+    plain_items: BTreeMap<Vec<String>, BTreeSet<String>>,
     modules: ModuleIndex,
     bare_imports: BareImports,
     invocations: Vec<MacroCall>,
@@ -1368,6 +1385,26 @@ impl MacroLinkage {
         (found, definite)
     }
 
+    fn imports_only_non_macros(&self, module: &[String], import: &MacroImport) -> bool {
+        let Some(source) = &import.source else {
+            return false;
+        };
+        let (parent, leaf) = match (&import.alias, source.split_last()) {
+            (Some(_), Some((name, parent))) => (parent, Some(name)),
+            (None, _) => (source.as_slice(), None),
+            _ => return false,
+        };
+        let paths = self.modules.resolve(parent, module);
+        paths.len() == 1
+            && paths.first_key_value().is_some_and(|(path, &definite)| {
+                definite
+                    && self
+                        .plain_items
+                        .get(path)
+                        .is_some_and(|items| leaf.is_none_or(|name| items.contains(name)))
+            })
+    }
+
     fn shadows_standard(&self, scope: &MacroScope, module: &[String], path: &[String]) -> bool {
         if !self.resolve(scope, module, path).0.is_empty() {
             return true;
@@ -1385,6 +1422,12 @@ impl MacroLinkage {
             let mut glob = false;
             let mut standard = false;
             for import in imports {
+                if path.len() == 1
+                    && (import.alias.is_none() || import.alias.as_ref() == path.first())
+                    && self.imports_only_non_macros(module, import)
+                {
+                    continue;
+                }
                 if import.alias.is_none() {
                     glob |= path.len() == 1;
                 } else if import.alias.as_ref() == path.first() {
@@ -1408,7 +1451,7 @@ impl MacroLinkage {
                 return !standard;
             }
         }
-        false
+        matches!(path, [name] if self.macro_prelude.iter().any(|entry| entry.as_ref().is_none_or(|n| n == name)))
     }
 
     fn resolve_path(&self, module: &[String], path: &[String], found: &mut Vec<usize>) -> bool {
@@ -1988,6 +2031,37 @@ impl Visit<'_> for LinkerSymbols<'_> {
         self.invocation(mac, false, false);
     }
 
+    fn visit_item_extern_crate(&mut self, item: &syn::ItemExternCrate) {
+        fn collect(meta: &syn::Meta, names: &mut BTreeSet<Option<String>>) {
+            if meta.path().is_ident("macro_use") {
+                if let syn::Meta::List(list) = meta
+                    && let Ok(args) = list.parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated,
+                    )
+                {
+                    names.extend(args.iter().map(|name| Some(name.unraw().to_string())));
+                } else {
+                    names.insert(None);
+                }
+            } else if let syn::Meta::List(list) = meta
+                && list.path.is_ident("cfg_attr")
+                && let Ok(args) = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                && args.first().and_then(cfg_constant) != Some(false)
+            {
+                for attr in args.iter().skip(1) {
+                    collect(attr, names);
+                }
+            }
+        }
+        if !self.disabled && !cfg_disabled(&item.attrs) {
+            for attr in &item.attrs {
+                collect(&attr.meta, &mut self.macros.macro_prelude);
+            }
+        }
+    }
+
     fn visit_item_use(&mut self, item: &syn::ItemUse) {
         if self.disabled || self.macros.scope.in_block || cfg_disabled(&item.attrs) {
             return;
@@ -1998,7 +2072,7 @@ impl Visit<'_> for LinkerSymbols<'_> {
         // including when the import itself is generated.
         SynScan::for_each_use(&item.tree, Vec::new(), &mut |path, alias, type_only| {
             if let Some(import) =
-                MacroImport::from_use(item, &path, alias.as_deref(), type_only, conditional)
+                self.macro_import(item, &path, alias.as_deref(), type_only, conditional)
             {
                 self.macros
                     .module_imports
@@ -2066,7 +2140,7 @@ impl Visit<'_> for LinkerSymbols<'_> {
             {
                 let conditional = cfg_may_disable(&item.attrs);
                 SynScan::for_each_use(&item.tree, Vec::new(), &mut |path, alias, type_only| {
-                    imports.extend(MacroImport::from_use(
+                    imports.extend(self.macro_import(
                         item,
                         &path,
                         alias.as_deref(),
@@ -2328,6 +2402,28 @@ impl SynScan {
         // Enum variants share the enum's visibility in this module.
         let depth = |vis: &syn::Visibility| visibility_depth(vis, module.len());
         let restriction = |vis: &syn::Visibility| (!is_public(vis)).then(|| depth(vis));
+        // A function and a re-exported macro may have the same name. Only
+        // waive shadow checks when the entire source module is accounted for.
+        if scope != Scope::Conditional
+            && !module.is_empty()
+            && let Some(names) = items
+                .iter()
+                .map(|item| {
+                    let ident = match item {
+                        syn::Item::Fn(f) if f.attrs.is_empty() => &f.sig.ident,
+                        syn::Item::Const(c) if c.attrs.is_empty() => &c.ident,
+                        syn::Item::Static(s) if s.attrs.is_empty() => &s.ident,
+                        _ => {
+                            let (name, _, attrs, kind) = item_type(item)?;
+                            (kind != TypeKind::Module && attrs.is_empty()).then_some(name)?
+                        }
+                    };
+                    Some(ident.unraw().to_string())
+                })
+                .collect::<Option<BTreeSet<_>>>()
+        {
+            self.macros.plain_items.insert(path_key(module), names);
+        }
         for item in items {
             // Visit declarations in source order, including out-of-line modules.
             let conditional_path = matches!(item, syn::Item::Mod(m) if m.attrs.iter().any(|a| cfg_attr_has(&a.meta, "path")));
@@ -4208,6 +4304,42 @@ pub fn keep() {{}}
             ("assert!(true)", "use std::assert; fn run() { helper!(); }"),
             (
                 "assert!(true)",
+                "mod values { pub fn assert(_: bool) {} } use values::assert; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "mod values { pub fn assert(_: bool) {} } use values::*; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "mod values { pub fn check() {} } mod nested { use super::values::check as assert; fn run() { helper!(); } }",
+            ),
+            (
+                "assert!(true)",
+                "mod values { pub fn assert(_: bool) {} } fn run() { use crate::values::*; helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "#[macro_use(check)] extern crate foreign; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "#[cfg(any())] #[macro_use] extern crate foreign; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "#[cfg_attr(any(), macro_use)] extern crate foreign; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "#[macro_use] extern crate foreign; use ::core::assert; fn run() { helper!(); }",
+            ),
+            (
+                "::core::assert!(true)",
+                "#[macro_use] extern crate foreign; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
                 "use foreign::*; use ::core::assert; fn run() { helper!(); }",
             ),
             (
@@ -4261,6 +4393,13 @@ pub fn keep() {{}}
     fn scanner_rejects_imported_expression_macros_in_generated_helpers() {
         for usage in [
             "use foreign::assert; fn run() { helper!(); }",
+            "#[macro_use] extern crate foreign; mod api { fn run() { helper!(); } }",
+            "fn run() { helper!(); } #[macro_use(check, r#assert)] extern crate foreign;",
+            "#[cfg_attr(feature = \"extra\", cfg_attr(all(), macro_use(assert)))] extern crate foreign; fn run() { helper!(); }",
+            "mod values { pub fn assert(_: bool) {} pub(crate) use foreign::check as assert; } use values::assert; fn run() { helper!(); }",
+            "mod values { pub fn assert(_: bool) {} } use values::assert; use foreign::*; fn run() { helper!(); }",
+            "mod values { pub fn assert(_: bool) {} } fn run() { use foreign as values; use values::assert; helper!(); }",
+            "#[cfg(feature = \"extra\")] mod values { pub fn assert(_: bool) {} } use values::*; fn run() { helper!(); }",
             "use foreign as core; use core::assert; fn run() { helper!(); }",
             "use foreign::{self as core}; use core::assert; fn run() { helper!(); }",
             "use foreign as core; fn run() { use core::assert; helper!(); }",
