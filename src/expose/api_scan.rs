@@ -1234,6 +1234,39 @@ struct MacroRule {
     previous: Option<usize>,
 }
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct MacroImport {
+    // None is a glob, which may supply any bare macro not bound by name.
+    alias: Option<String>,
+    target: Vec<String>,
+    conditional: bool,
+}
+
+impl MacroImport {
+    fn from_use(
+        item: &syn::ItemUse,
+        path: &[String],
+        alias: Option<&str>,
+        type_only: bool,
+        conditional: bool,
+    ) -> Option<Self> {
+        let alias = alias.map(plain_ident);
+        // A grouped `self` cannot import a macro, but can rename its crate.
+        if type_only && !matches!(alias, Some("std" | "core")) {
+            return None;
+        }
+        let mut target = path_key(path);
+        if item.leading_colon.is_some() {
+            target.insert(0, "::".into());
+        }
+        Some(Self {
+            alias: alias.map(str::to_owned),
+            target,
+            conditional,
+        })
+    }
+}
+
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct MacroScope {
     last: Option<usize>,
@@ -1241,8 +1274,9 @@ struct MacroScope {
     last_call: Option<usize>,
     // Where lookup resumes if a rule or its entire importing module is absent.
     fallbacks: BTreeMap<usize, Option<usize>>,
-    // (local name, target path, conditional), innermost last.
-    block_imports: Vec<(String, Vec<String>, bool)>,
+    // Group imports by block, innermost last. Named imports beat globs only
+    // in the same scope, not in a block nested inside it.
+    block_imports: Vec<Vec<MacroImport>>,
     in_block: bool,
     // An import emitted by a conditional invocation can itself be absent.
     conditional: bool,
@@ -1279,6 +1313,8 @@ struct MacroLinkage {
     definite: BTreeSet<Vec<String>>,
     // Bare imports can also refer to a rule introduced by an earlier invocation.
     textual_imports: Vec<(String, Vec<String>, MacroScope)>,
+    // Unlike textual bindings, module imports apply even before their declaration.
+    module_imports: BTreeMap<Vec<String>, Vec<MacroImport>>,
     modules: ModuleIndex,
     bare_imports: BareImports,
     invocations: Vec<MacroCall>,
@@ -1319,8 +1355,11 @@ impl MacroLinkage {
                     current = rule.previous;
                 }
             }
-            for (alias, target, conditional) in scope.block_imports.iter().rev() {
-                if alias == name && self.resolve_path(module, target, &mut found) && !conditional {
+            for import in scope.block_imports.iter().flatten().rev() {
+                if import.alias.as_ref() == Some(name)
+                    && self.resolve_path(module, &import.target, &mut found)
+                    && !import.conditional
+                {
                     return (found, true);
                 }
             }
@@ -1330,12 +1369,46 @@ impl MacroLinkage {
     }
 
     fn shadows_standard(&self, scope: &MacroScope, module: &[String], path: &[String]) -> bool {
+        if !self.resolve(scope, module, path).0.is_empty() {
+            return true;
+        }
         // A block in an isolated expansion can import a rule from the caller's
-        // module tree, which is absent from the local index.
-        !self.resolve(scope, module, path).0.is_empty()
-            || scope.block_imports.iter().any(|(alias, target, _)| {
-                path.first() == Some(alias) && !standard_expression_macro(target)
-            })
+        // module tree, which is absent from the local index. Foreign imports
+        // also have no local rule ID. Only an explicit standard import can
+        // rule out a competing glob in every configuration.
+        let mut scopes = scope
+            .block_imports
+            .iter()
+            .rev()
+            .chain(self.module_imports.get(module));
+        while let Some(imports) = scopes.next() {
+            let mut glob = false;
+            let mut standard = false;
+            for import in imports {
+                if import.alias.is_none() {
+                    glob |= path.len() == 1;
+                } else if import.alias.as_ref() == path.first() {
+                    if import.target.len() < 2 || !standard_expression_macro(&import.target) {
+                        return true;
+                    }
+                    // Resolve a relative `use core::assert` where it was declared,
+                    // not in a nested block that happens to invoke the helper.
+                    if let [root, _] = import.target.as_slice()
+                        && imports
+                            .iter()
+                            .chain(scopes.clone().flatten())
+                            .any(|other| other.alias.as_ref() == Some(root))
+                    {
+                        return true;
+                    }
+                    standard |= !import.conditional;
+                }
+            }
+            if glob || standard {
+                return !standard;
+            }
+        }
+        false
     }
 
     fn resolve_path(&self, module: &[String], path: &[String], found: &mut Vec<usize>) -> bool {
@@ -1585,8 +1658,9 @@ impl MacroLinkage {
                 let (Some(site), [name]) = (site, path) else {
                     return false;
                 };
-                let imported = call.scope.block_imports.iter().any(|(alias, target, _)| {
-                    alias == name && matches!(target.as_slice(), [source] if *source == rule.name)
+                let imported = call.scope.block_imports.iter().flatten().any(|import| {
+                    import.alias.as_ref() == Some(name)
+                        && matches!(import.target.as_slice(), [source] if *source == rule.name)
                 });
                 (*name == rule.name || imported)
                     && self.can_see_generated(&call.scope, &rule.name, site)
@@ -1923,6 +1997,15 @@ impl Visit<'_> for LinkerSymbols<'_> {
         // path-based binding. Capture the definition visible at the use,
         // including when the import itself is generated.
         SynScan::for_each_use(&item.tree, Vec::new(), &mut |path, alias, type_only| {
+            if let Some(import) =
+                MacroImport::from_use(item, &path, alias.as_deref(), type_only, conditional)
+            {
+                self.macros
+                    .module_imports
+                    .entry(path_key(&self.module))
+                    .or_default()
+                    .push(import);
+            }
             if item.leading_colon.is_none()
                 && !type_only
                 && let ([source], Some(name)) = (path.as_slice(), &alias)
@@ -1976,21 +2059,25 @@ impl Visit<'_> for LinkerSymbols<'_> {
         let outer = self.macros.scope.clone();
         self.macros.scope.in_block = true;
         // Unlike textual rules, a block import is visible before its statement.
+        let mut imports = Vec::new();
         for stmt in &block.stmts {
             if let syn::Stmt::Item(syn::Item::Use(item)) = stmt
                 && !cfg_disabled(&item.attrs)
             {
-                let prefix = item.leading_colon.iter().map(|_| "::".to_owned()).collect();
-                SynScan::for_each_use(&item.tree, prefix, &mut |path, alias, type_only| {
-                    if !type_only && let Some(name) = alias {
-                        self.macros.scope.block_imports.push((
-                            plain_ident(&name).to_owned(),
-                            path_key(&path),
-                            cfg_may_disable(&item.attrs),
-                        ));
-                    }
+                let conditional = cfg_may_disable(&item.attrs);
+                SynScan::for_each_use(&item.tree, Vec::new(), &mut |path, alias, type_only| {
+                    imports.extend(MacroImport::from_use(
+                        item,
+                        &path,
+                        alias.as_deref(),
+                        type_only,
+                        conditional,
+                    ));
                 });
             }
+        }
+        if !imports.is_empty() {
+            self.macros.scope.block_imports.push(imports);
         }
         visit::visit_block(self, block);
         self.macros.scope = outer;
@@ -4118,6 +4205,35 @@ pub fn keep() {{}}
         for (body, usage) in [
             ("stringify!(keep)", "fn run() { let _ = helper!(); }"),
             ("assert!(true)", "fn run() { helper!(); }"),
+            ("assert!(true)", "use std::assert; fn run() { helper!(); }"),
+            (
+                "assert!(true)",
+                "use foreign::*; use ::core::assert; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "use foreign as core; use ::core::assert; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "use core::assert; fn run() { use foreign as core; helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "use foreign::*; fn run() { use std::assert; helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "#[cfg(any())] use foreign::assert; fn run() { helper!(); }",
+            ),
+            (
+                "assert!(true)",
+                "mod other { use foreign::*; } fn run() { helper!(); }",
+            ),
+            (
+                "::core::assert!(true)",
+                "use foreign::*; fn run() { helper!(); }",
+            ),
             (
                 r#"println!("{}", stringify!(keep))"#,
                 "fn run() { helper!(); dbg!(helper!()); }",
@@ -4138,6 +4254,32 @@ pub fn keep() {{}}
                 [("probe_keep".into(), "probe::keep".into())],
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn scanner_rejects_imported_expression_macros_in_generated_helpers() {
+        for usage in [
+            "use foreign::assert; fn run() { helper!(); }",
+            "use foreign as core; use core::assert; fn run() { helper!(); }",
+            "use foreign::{self as core}; use core::assert; fn run() { helper!(); }",
+            "use foreign as core; fn run() { use core::assert; helper!(); }",
+            "fn run() { use foreign::{self as core}; use core::assert; helper!(); }",
+            "fn run() { helper!(); } use ::foreign::{check as assert};",
+            "mod nested { use foreign::*; fn run() { helper!(); } }",
+            "mod bridge { pub(crate) use foreign::check as assert; } use crate::bridge::*; fn run() { helper!(); }",
+            "#[cfg(feature = \"extra\")] use foreign::assert; fn run() { helper!(); }",
+            "fn run() { helper!(); use foreign::*; }",
+            "use std::assert; fn run() { use foreign::*; helper!(); }",
+            "fn run() { use std::assert; { use foreign::*; helper!(); } }",
+        ] {
+            let report = scan_generated_helper("assert!(true)", usage);
+            assert_eq!(
+                report.unresolved_linker_macro.as_deref(),
+                Some("define"),
+                "{usage}"
+            );
+            assert!(report.exports.is_empty(), "{usage}");
         }
     }
 
