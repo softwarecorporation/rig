@@ -56,7 +56,8 @@ pub fn write_hare_path_native(
     built: &crate::expose::path_native::PathNativeBuild,
 ) -> Result<()> {
     let meta = crate::expose::path_native::path_native_meta_comment(name, dep, built);
-    let mut exports = crate::expose::c_header_scan::scan_headers(&built.headers);
+    let mut exports =
+        crate::expose::c_header_scan::scan_headers_for(&built.headers, &dep.ecosystem);
     if dep.ecosystem == "zig" {
         for e in crate::expose::zig_export_scan::scan_zig_sources(&built.source_root) {
             if !exports.iter().any(|x| x.export_name == e.export_name) {

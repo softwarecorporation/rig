@@ -59,7 +59,8 @@ pub fn write_d_path_native(
 ) -> Result<()> {
     let safe = name.replace('-', "_");
     let meta = crate::expose::path_native::path_native_meta_comment(name, dep, built);
-    let mut exports = crate::expose::c_header_scan::scan_headers(&built.headers);
+    let mut exports =
+        crate::expose::c_header_scan::scan_headers_for(&built.headers, &dep.ecosystem);
     if dep.ecosystem == "zig" {
         for e in crate::expose::zig_export_scan::scan_zig_sources(&built.source_root) {
             if !exports.iter().any(|x| x.export_name == e.export_name) {
@@ -72,6 +73,7 @@ pub fn write_d_path_native(
          // Do not edit — regenerate with `rig sync` / `rig add`.\n\
          // Link: -L{dir} -l{lib}\n\
          module rig_bindings.{safe};\n\
+         import core.stdc.config;\n\
          \n\
          pragma(lib, \"{lib}\");\n\
          // Add -L{dir} on the dmd/ldc command line (or DUB lflags).\n\

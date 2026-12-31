@@ -129,7 +129,12 @@ pub fn emit_csharp_dllimports(exports: &[ExportFn], lib_name: &str) -> String {
         out.push_str(&format!(
             "\n    [DllImport(\"{lib_name}\", CallingConvention = CallingConvention.Cdecl)]\n\
              public static extern {} {}({params});\n",
-            e.ret.csharp_ty(),
+            // Native string returns can borrow static or thread-local storage.
+            // P/Invoke must not free the pointer after marshaling it.
+            match e.ret {
+                FfiType::ConstCChar | FfiType::MutCChar => "IntPtr".into(),
+                _ => e.ret.csharp_ty(),
+            },
             e.export_name
         ));
     }
@@ -169,11 +174,10 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
                     .any(|p| matches!(p.adapt, TypeAdapt::NonNull | TypeAdapt::OptionNonNull)))
     });
     let needs_non_zero = exports.iter().any(|e| {
-        matches!(e.kind, ExportKind::AutoWrap | ExportKind::UpstreamExternC)
-            && (matches!(e.ret_adapt, TypeAdapt::NonZero)
-                || e.params
-                    .iter()
-                    .any(|p| matches!(p.adapt, TypeAdapt::NonZero)))
+        e.kind == ExportKind::AutoWrap
+            && e.params
+                .iter()
+                .any(|p| matches!(p.adapt, TypeAdapt::NonZero | TypeAdapt::OptionNonZero))
     });
     if needs_c_void {
         out.push_str("use std::os::raw::c_void;\n");
@@ -190,14 +194,9 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
         if matches!(e.kind, ExportKind::Marker | ExportKind::Enrichment) {
             continue;
         }
-        // Upstream `#[no_mangle] extern "C"` items already exist in the linked
-        // surface; redefining them here would shadow the callee and self-recurse.
-        if e.kind == ExportKind::UpstreamExternC
-            && e.rust_callee
-                .as_deref()
-                .and_then(|c| c.rsplit("::").next())
-                .is_some_and(|callee| callee == e.export_name)
-        {
+        // Upstream `#[no_mangle]` / `#[export_name]` items are already exported
+        // by the linked crate; redefining the symbol here would clash.
+        if e.kind == ExportKind::UpstreamExternC {
             continue;
         }
         let Some(callee) = e.rust_callee.as_deref() else {
@@ -242,6 +241,9 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
                     ));
                     arg_exprs.push(p.name.clone());
                 }
+                TypeAdapt::OptionNonZero => {
+                    arg_exprs.push(format!("{}::new({})", nonzero_type_name(&p.ty), p.name));
+                }
                 TypeAdapt::StrSlice => {
                     let len = e.params.get(pi + 1).map(|q| q.name.as_str()).unwrap_or("0");
                     pre.push_str(&format!(
@@ -267,10 +269,12 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
             }
         }
         let args = arg_exprs.join(", ");
+        // Resolve the dependency in the extern prelude even when its name is
+        // also a type in the generated façade (for example, RigPanicState).
         let call = if e.is_unsafe {
-            format!("unsafe {{ {callee}({args}) }}")
+            format!("unsafe {{ ::{callee}({args}) }}")
         } else {
-            format!("{callee}({args})")
+            format!("::{callee}({args})")
         };
         let body_core = match e.ret_adapt {
             TypeAdapt::Identity | TypeAdapt::StrSlice | TypeAdapt::ByteSlice => call,
@@ -284,6 +288,7 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
             }
             TypeAdapt::NonNull => format!("{call}.as_ptr()"),
             TypeAdapt::NonZero => format!("{call}.get()"),
+            TypeAdapt::OptionNonZero => format!("{call}.map_or(0, |n| n.get())"),
         };
         let body = format!("{pre}{body_core}");
         let ret = e.ret.rust_ty();
@@ -293,8 +298,16 @@ pub fn emit_rust_wrappers(exports: &[ExportFn]) -> String {
         } else {
             format!(" -> {ret}")
         };
+        // A panic must not unwind across `extern "C"`: `rig_guard` (defined in
+        // every façade) catches it and returns the same zero/null value used for
+        // rejected inputs.
+        let fallback = if early.is_empty() {
+            "()"
+        } else {
+            early.as_str()
+        };
         out.push_str(&format!(
-            "\n#[no_mangle]\npub {unsafe_kw}extern \"C\" fn {}({params_sig}){ret_arrow} {{\n    {body}\n}}\n",
+            "\n#[no_mangle]\npub {unsafe_kw}extern \"C\" fn {}({params_sig}){ret_arrow} {{\n    self::rig_guard({fallback}, move || {{\n    {body}\n    }})\n}}\n",
             e.export_name
         ));
     }

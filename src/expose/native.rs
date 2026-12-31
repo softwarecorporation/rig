@@ -12,7 +12,7 @@ pub struct NativeBuild {
     pub lib_path: std::path::PathBuf,
 }
 
-/// Ensure shim exists, `cargo build --release`, install into native out dir.
+/// Build the release library and install it into the native output directory.
 pub fn build_cargo_cdylib(
     ctx: &AppCtx,
     name: &str,
@@ -20,22 +20,40 @@ pub fn build_cargo_cdylib(
     dep: &Dependency,
 ) -> Result<NativeBuild> {
     let artifacts = shim::ensure_shim(ctx, name, resolved, dep)?;
-    let status = Command::new("cargo")
-        .arg("build")
+    // Each transaction stages a fresh shim. Keep dependency builds across syncs.
+    let target_dir = ctx
+        .root
+        .join(&ctx.manifest.expose.cache)
+        .join("cargo")
+        .join(name);
+    let mut cargo = Command::new("cargo");
+    cargo
+        .args(["rustc", "--lib"])
         .arg("--release")
+        .arg("--target-dir")
+        .arg(&target_dir)
         .arg("--manifest-path")
         .arg(artifacts.shim_dir.join("Cargo.toml"))
-        .current_dir(&artifacts.shim_dir)
-        .status()
-        .context("spawn cargo build for rig shim")?;
+        .current_dir(&artifacts.shim_dir);
+    if !artifacts.passthrough {
+        // The generated guard must also be able to catch panics in dependencies.
+        cargo.env("CARGO_PROFILE_RELEASE_PANIC", "unwind");
+    }
+    // Mach-O consumers must not record the ephemeral build path as a dependency.
+    #[cfg(target_os = "macos")]
+    cargo.args(["--", "-C"]).arg(format!(
+        "link-arg=-Wl,-install_name,@rpath/lib{}.dylib",
+        artifacts.lib_name
+    ));
+    let status = cargo.status().context("spawn cargo build for rig shim")?;
     if !status.success() {
         bail!(
             "cargo build failed for shim {} (status {status})",
             artifacts.shim_dir.display()
         );
     }
-    let target_dir = artifacts.shim_dir.join("target");
-    let lib_path = shim::install_artifacts(&artifacts, &target_dir)?;
+    let staged = shim::install_artifacts(&artifacts, &target_dir)?;
+    let lib_path = shim::native_out_dir(ctx, name).join(staged.file_name().unwrap());
     Ok(NativeBuild {
         artifacts,
         lib_path,

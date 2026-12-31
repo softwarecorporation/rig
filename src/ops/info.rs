@@ -6,7 +6,7 @@ use crate::util;
 use anyhow::Result;
 
 pub fn run(args: &InfoArgs, g: &Globals) -> Result<u8> {
-    if let Ok(ctx) = util::load_ctx(g, false)
+    if let Some(ctx) = util::load_project_ctx(g)?
         && let Some(dep) = ctx.manifest.dependencies.get(&args.package)
     {
         println!("name:       {}", args.package);

@@ -14,7 +14,7 @@
 //!    (inspectable via path), build that crate directly — no redundant façade.
 //! 2. Else generate a thin façade crate (unsafe only in the façade) that depends
 //!    on the package and exports the markers above.
-//! 3. Known enrichments (e.g. `rx4`) may export additional symbols.
+//! 3. Known enrichments (e.g. `sha2`) may export additional symbols.
 //!
 //! Auto-wrap: when sources are available, rig scans for simple `pub fn` /
 //! existing `extern "C"` / `extern "C-unwind"` surfaces and exports them from
@@ -110,11 +110,20 @@ fn lib_name_from_cargo(cargo_toml: &Path, fallback: &str) -> String {
     crate_ident(fallback)
 }
 
-fn resolve_dep_path(resolved: Option<&ResolvedPackage>, dep: &Dependency) -> Option<PathBuf> {
+/// `path:` pins are relative to the project root, not the shim or the cwd.
+fn dep_path(root: &Path, resolved: Option<&ResolvedPackage>, dep: &Dependency) -> Option<PathBuf> {
     let path = resolved
         .and_then(|r| r.path.as_deref())
         .or(dep.path.as_deref())?;
-    let pb = PathBuf::from(path);
+    Some(root.join(path))
+}
+
+fn resolve_dep_path(
+    root: &Path,
+    resolved: Option<&ResolvedPackage>,
+    dep: &Dependency,
+) -> Option<PathBuf> {
+    let pb = dep_path(root, resolved, dep)?;
     if pb.join("Cargo.toml").is_file() {
         Some(pb)
     } else {
@@ -130,20 +139,44 @@ pub fn ensure_shim(
     dep: &Dependency,
 ) -> Result<ShimArtifacts> {
     let out_dir = native_out_dir(ctx, name);
+    let shim = shim_dir(ctx, name);
+    // Publishing the shim replaces the directory, including any staging area inside it.
+    if crate::util::paths::is_within(&shim, &out_dir) {
+        bail!(
+            "native output {} must be outside the shim directory {}",
+            out_dir.display(),
+            shim.display()
+        );
+    }
     std::fs::create_dir_all(&out_dir)?;
+    let out_dir = crate::manifest::lock::stage_dir(&out_dir)?;
+    crate::util::ensure_parent(&shim)?;
+    let dir = crate::manifest::lock::stage(&shim)?;
+    let version = resolved
+        .map(|r| r.version.as_str())
+        .or(dep.version.as_deref())
+        .unwrap_or("*");
 
     // Passthrough: upstream already ships a cdylib — build it directly.
-    if let Some(path) = resolve_dep_path(resolved, dep) {
+    if let Some(path) = resolve_dep_path(&ctx.root, resolved, dep) {
         let manifest = path.join("Cargo.toml");
         if crate_has_cdylib(&manifest) {
             let lib_name = lib_name_from_cargo(&manifest, name);
             let (header_path, exports) = write_passthrough_header(&out_dir, name, &lib_name)?;
-            let dir = shim_dir(ctx, name);
             std::fs::create_dir_all(&dir)?;
-            let _ = std::fs::copy(&header_path, dir.join(header_path.file_name().unwrap()));
+            std::fs::copy(&header_path, dir.join(header_path.file_name().unwrap()))?;
             std::fs::write(
                 dir.join("PASSTHROUGH"),
                 format!("upstream cdylib at {}\n", path.display()),
+            )?;
+            let scan = ScanReport::default();
+            write_surface_json(
+                &dir.join("surface.json"),
+                name,
+                version,
+                &lib_name,
+                &exports,
+                &scan,
             )?;
             return Ok(ShimArtifacts {
                 shim_dir: path,
@@ -152,21 +185,30 @@ pub fn ensure_shim(
                 out_dir,
                 passthrough: true,
                 exports,
-                scan: ScanReport::default(),
+                scan,
             });
         }
     }
 
-    let dir = shim_dir(ctx, name);
     std::fs::create_dir_all(dir.join("src")).with_context(|| format!("mkdir {}", dir.display()))?;
+    // A fresh staging directory must not turn sync into a dependency update.
+    // Let Cargo revise the existing resolution only if the manifest requires it.
+    let staged_lock = dir.join("Cargo.lock");
+    if dir != shim && !staged_lock.try_exists()? {
+        let lock = shim.join("Cargo.lock");
+        if shim.is_symlink() || lock.is_symlink() {
+            bail!("cannot stage a symlinked façade lock: {}", lock.display());
+        }
+        match crate::manifest::lock::read(&lock) {
+            Ok(contents) => std::fs::write(staged_lock, contents)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read {}", lock.display())),
+        }
+    }
 
     let lib_name = format!("{}_ffi", crate_ident(name));
-    let version = resolved
-        .map(|r| r.version.as_str())
-        .or(dep.version.as_deref())
-        .unwrap_or("*");
 
-    let dep_toml = cargo_dep_line(name, resolved, dep)?;
+    let dep_toml = cargo_dep_line(&ctx.root, name, resolved, dep)?;
     let cargo_toml = format!(
         r#"[package]
 name = "{lib_name}"
@@ -175,6 +217,8 @@ edition = "2021"
 publish = false
 license = "ISC"
 description = "rig-generated C ABI façade for {name}"
+
+[workspace]
 
 [lib]
 name = "{lib_name}"
@@ -187,7 +231,7 @@ path = "src/lib.rs"
     );
     std::fs::write(dir.join("Cargo.toml"), cargo_toml)?;
 
-    let path_hint = resolve_dep_path(resolved, dep);
+    let path_hint = resolve_dep_path(&ctx.root, resolved, dep);
     let cache = ctx.root.join(&ctx.manifest.expose.cache).join("crates");
 
     let (lib_rs, header, exports, scan) = match name {
@@ -250,14 +294,14 @@ path = "src/lib.rs"
     std::fs::write(dir.join("src/lib.rs"), &lib_rs)?;
     let header_path = dir.join(format!("{lib_name}.h"));
     std::fs::write(&header_path, &header)?;
-    let _ = write_surface_json(
+    write_surface_json(
         &dir.join("surface.json"),
         name,
         version,
         &lib_name,
         &exports,
         &scan,
-    );
+    )?;
 
     Ok(ShimArtifacts {
         shim_dir: dir,
@@ -283,6 +327,11 @@ fn build_generic_surface(
     let mut wraps: Vec<ExportFn> = Vec::new();
     if let Some(src) = locate_or_fetch_sources(name, version, path_hint, cache, expected_checksum) {
         scan = scan_crate_sources(&src, name);
+        if let Some(mac) = &scan.unresolved_linker_macro {
+            bail!(
+                "cannot generate façade for {name}: cannot determine linker symbols emitted by `{mac}!`"
+            );
+        }
         const MAX_AUTO: usize = 256;
         wraps = scan
             .exports
@@ -303,6 +352,23 @@ fn build_generic_surface(
         }
     }
     let mut exports = marker_exports(name, version);
+    // Filtering wrapper records cannot remove a symbol defined by the dependency.
+    for marker in &exports {
+        if scan.upstream_symbols.contains(&marker.export_name) {
+            bail!(
+                "cannot generate façade for {name}: upstream defines reserved symbol `{}`",
+                marker.export_name
+            );
+        }
+    }
+    // Marker symbols are defined by the façade itself; an upstream fn that
+    // auto-wraps to the same name (e.g. `pub fn last_panic`) would clash.
+    let before = wraps.len();
+    wraps.retain(|w| {
+        !matches!(w.export_name.as_str(), "rig_guard" | "RIG_LAST_PANIC")
+            && !exports.iter().any(|m| m.export_name == w.export_name)
+    });
+    scan.skipped_unfriendly += before - wraps.len();
     exports.extend(wraps);
     let note = scan_note(&scan);
     let lib_rs = generic_lib_rs_with_wraps(name, version, &exports, &note);
@@ -317,11 +383,13 @@ fn scan_note(scan: &ScanReport) -> String {
         .filter(|e| matches!(e.kind, ExportKind::AutoWrap | ExportKind::UpstreamExternC))
         .count();
     format!(
-        "auto-wrap: {callable} callable; skipped generics={} async={} unfriendly={} impl_methods={}",
+        "auto-wrap: {callable} callable; skipped generics={} async={} unfriendly={} impl_methods={} private={} unparsable_files={}",
         scan.skipped_generics,
         scan.skipped_async,
         scan.skipped_unfriendly,
-        scan.skipped_impl_methods
+        scan.skipped_impl_methods,
+        scan.skipped_private,
+        scan.parse_errors
     )
 }
 
@@ -344,6 +412,8 @@ fn write_surface_json(
             "async": scan.skipped_async,
             "unfriendly": scan.skipped_unfriendly,
             "impl_methods": scan.skipped_impl_methods,
+            "private": scan.skipped_private,
+            "unparsable_files": scan.parse_errors,
         },
         "source_root": scan.source_root.as_ref().map(|p| p.display().to_string()),
     });
@@ -374,6 +444,15 @@ fn marker_exports(name: &str, _version: &str) -> Vec<ExportFn> {
         },
         ExportFn {
             export_name: format!("{safe}_name"),
+            rust_callee: None,
+            params: vec![],
+            ret: FfiType::ConstCChar,
+            ret_adapt: Default::default(),
+            kind: ExportKind::Marker,
+            is_unsafe: false,
+        },
+        ExportFn {
+            export_name: format!("{safe}_last_panic"),
             rust_callee: None,
             params: vec![],
             ret: FfiType::ConstCChar,
@@ -518,7 +597,9 @@ fn write_passthrough_header(
     name: &str,
     lib_name: &str,
 ) -> Result<(PathBuf, Vec<ExportFn>)> {
-    let exports = marker_exports(name, "");
+    // Upstream cdylibs are linked as-is: no rig façade, so no `_last_panic`.
+    let mut exports = marker_exports(name, "");
+    exports.retain(|e| !e.export_name.ends_with("_last_panic"));
     let header = header_from_exports(name, lib_name, &exports, Some("passthrough markers only"));
     let path = out_dir.join(format!("{}_rig_discover.h", crate_ident(name)));
     std::fs::write(
@@ -534,19 +615,17 @@ fn write_passthrough_header(
 }
 
 fn cargo_dep_line(
+    root: &Path,
     name: &str,
     resolved: Option<&ResolvedPackage>,
     dep: &Dependency,
 ) -> Result<String> {
     let crate_name = name;
 
-    if let Some(path) = resolved
-        .and_then(|r| r.path.as_deref())
-        .or(dep.path.as_deref())
-    {
+    if let Some(path) = dep_path(root, resolved, dep) {
         return Ok(format!(
             "{crate_name} = {{ path = \"{}\", default-features = false }}",
-            escape_toml_str(path)
+            escape_toml_str(&path.display().to_string())
         ));
     }
     if let Some(git) = resolved
@@ -572,11 +651,87 @@ fn cargo_dep_line(
     ))
 }
 
+/// Façade source for panic containment, emitted into every generated
+/// `lib.rs`. A panic in wrapped Rust code yields `fallback` (0 / null, or -127
+/// for the status-code helpers) instead of unwinding into, or aborting, the
+/// foreign caller; `{prefix}_last_panic()` tells the caller it happened.
+fn rig_guard_src(prefix: &str) -> String {
+    format!(
+        r#"
+#[cfg(not(panic = "unwind"))]
+compile_error!("rig requires panic=unwind to contain panics in generated C ABI wrappers");
+
+struct RigPanicState {{
+    messages: std::vec::Vec<std::ffi::CString>,
+    failed: bool,
+}}
+
+thread_local! {{
+    static RIG_LAST_PANIC: std::cell::RefCell<RigPanicState> =
+        const {{ std::cell::RefCell::new(RigPanicState {{ messages: std::vec::Vec::new(), failed: false }}) }};
+}}
+
+/// Contain panics at the C ABI boundary: a panic yields `fallback` instead of
+/// unwinding into (or aborting) the foreign caller, and is recorded for
+/// `{prefix}_last_panic` while thread-local storage remains available.
+#[allow(dead_code)]
+fn rig_guard<R>(fallback: R, f: impl std::ops::FnOnce() -> R) -> R {{
+    // A callback can return a nested diagnostic pointer through the outer call.
+    // Only entry to another call ends the lifetime of those strings.
+    let _ = RIG_LAST_PANIC.try_with(|p| {{
+        let mut state = p.borrow_mut();
+        state.messages.clear();
+        state.failed = false;
+    }});
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {{
+        Ok(value) => {{
+            // A callback may have caught a nested panic during this successful call.
+            let _ = RIG_LAST_PANIC.try_with(|p| p.borrow_mut().failed = false);
+            value
+        }}
+        Err(payload) => {{
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<std::string::String>().cloned())
+                .unwrap_or_else(|| "panic".to_string());
+            // A panic_any payload may itself panic on Drop. Never run another
+            // untrusted destructor on the secondary payload.
+            if let Err(secondary) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {{
+                std::mem::forget(secondary);
+            }}
+            let msg = std::ffi::CString::new(msg.replace('\0', " ")).unwrap_or_default();
+            let _ = RIG_LAST_PANIC.try_with(|p| {{
+                let mut state = p.borrow_mut();
+                state.messages.push(msg);
+                state.failed = true;
+            }});
+            fallback
+        }}
+    }}
+}}
+
+/// Panic message from this thread's most recent call into a wrapped function,
+/// or null after a successful call or thread-local teardown. Valid until the next such call.
+#[no_mangle]
+pub extern "C" fn {prefix}_last_panic() -> *const c_char {{
+    RIG_LAST_PANIC
+        .try_with(|p| {{
+            let state = p.borrow();
+            state.messages.last().filter(|_| state.failed).map_or(std::ptr::null(), |m| m.as_ptr())
+        }})
+        .unwrap_or(std::ptr::null())
+}}
+"#
+    )
+}
+
 fn escape_toml_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn sha2_lib_rs(version: &str) -> String {
+    let guard = rig_guard_src("sha2");
     format!(
         r#"//! rig-generated C ABI façade for `sha2` (markers + SHA-256/512 helpers).
 //! Domain helpers are known enrichments — not a full digest API.
@@ -584,7 +739,7 @@ fn sha2_lib_rs(version: &str) -> String {
 use sha2::{{Digest, Sha256, Sha512}};
 use std::os::raw::c_char;
 use std::slice;
-
+{guard}
 #[no_mangle]
 pub extern "C" fn sha2_abi_version() -> u32 {{
     3
@@ -605,6 +760,7 @@ pub extern "C" fn sha2_name() -> *const c_char {{
 /// Returns `0` on success, `-1` if `data` is null with nonzero len, `-2` if `out` is null.
 #[no_mangle]
 pub extern "C" fn sha2_hash_256(data: *const u8, len: usize, out: *mut u8) -> i32 {{
+    rig_guard(-127, move || {{
     if out.is_null() {{
         return -2;
     }}
@@ -621,6 +777,7 @@ pub extern "C" fn sha2_hash_256(data: *const u8, len: usize, out: *mut u8) -> i3
         slice::from_raw_parts_mut(out, 32).copy_from_slice(&digest);
     }}
     0
+    }})
 }}
 
 /// Hash `len` bytes at `data` into a 64-byte `out` buffer (SHA-512).
@@ -628,6 +785,7 @@ pub extern "C" fn sha2_hash_256(data: *const u8, len: usize, out: *mut u8) -> i3
 /// Returns `0` on success, `-1` if `data` is null with nonzero len, `-2` if `out` is null.
 #[no_mangle]
 pub extern "C" fn sha2_hash_512(data: *const u8, len: usize, out: *mut u8) -> i32 {{
+    rig_guard(-127, move || {{
     if out.is_null() {{
         return -2;
     }}
@@ -644,6 +802,7 @@ pub extern "C" fn sha2_hash_512(data: *const u8, len: usize, out: *mut u8) -> i3
         slice::from_raw_parts_mut(out, 64).copy_from_slice(&digest);
     }}
     0
+    }})
 }}
 "#
     )
@@ -675,12 +834,13 @@ int32_t sha2_hash_512(const uint8_t *data, size_t len, uint8_t *out);
 }
 
 fn crc32fast_lib_rs(version: &str) -> String {
+    let guard = rig_guard_src("crc32fast");
     format!(
         r#"//! rig-generated C ABI façade for `crc32fast` (markers + hash helper).
 
 use std::os::raw::c_char;
 use std::slice;
-
+{guard}
 #[no_mangle]
 pub extern "C" fn crc32fast_abi_version() -> u32 {{
     2
@@ -702,17 +862,20 @@ pub extern "C" fn crc32fast_name() -> *const c_char {{
 /// callers should validate pointers).
 #[no_mangle]
 pub extern "C" fn crc32fast_hash(data: *const u8, len: usize) -> u32 {{
+    rig_guard(0, move || {{
     if len == 0 || data.is_null() {{
         return crc32fast::hash(&[]);
     }}
     let input = unsafe {{ slice::from_raw_parts(data, len) }};
     crc32fast::hash(input)
+    }})
 }}
 "#
     )
 }
 
 fn md5_lib_rs(version: &str) -> String {
+    let guard = rig_guard_src("md5");
     format!(
         r#"//! rig-generated C ABI façade for `md-5` (markers + MD5 helper).
 //! Known enrichment — MD5 is not for new security-sensitive designs.
@@ -720,7 +883,7 @@ fn md5_lib_rs(version: &str) -> String {
 use md5::{{Digest, Md5}};
 use std::os::raw::c_char;
 use std::slice;
-
+{guard}
 #[no_mangle]
 pub extern "C" fn md5_abi_version() -> u32 {{
     2
@@ -739,6 +902,7 @@ pub extern "C" fn md5_name() -> *const c_char {{
 /// MD5: write 16 bytes to `out`. 0 ok; -1 null data; -2 null out.
 #[no_mangle]
 pub extern "C" fn md5_hash(data: *const u8, len: usize, out: *mut u8) -> i32 {{
+    rig_guard(-127, move || {{
     if out.is_null() {{
         return -2;
     }}
@@ -755,6 +919,7 @@ pub extern "C" fn md5_hash(data: *const u8, len: usize, out: *mut u8) -> i32 {{
         slice::from_raw_parts_mut(out, 16).copy_from_slice(&digest);
     }}
     0
+    }})
 }}
 "#
     )
@@ -839,12 +1004,13 @@ fn hex_exports() -> Vec<ExportFn> {
 }
 
 fn hex_lib_rs(version: &str) -> String {
+    let guard = rig_guard_src("hex");
     format!(
         r#"//! rig-generated C ABI façade for `hex` (markers + encode/decode helpers).
 
 use std::os::raw::c_char;
 use std::slice;
-
+{guard}
 #[no_mangle]
 pub extern "C" fn hex_abi_version() -> u32 {{
     2
@@ -863,7 +1029,9 @@ pub extern "C" fn hex_name() -> *const c_char {{
 /// Bytes needed to hex-encode `len` input bytes (no NUL).
 #[no_mangle]
 pub extern "C" fn hex_encode_len(len: usize) -> usize {{
+    rig_guard(0, move || {{
     len.saturating_mul(2)
+    }})
 }}
 
 /// Hex-encode `len` bytes at `data` into `out` (must be >= 2*len).
@@ -875,6 +1043,7 @@ pub extern "C" fn hex_encode(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {{
+    rig_guard(-127, move || {{
     if out.is_null() {{
         return -2;
     }}
@@ -895,6 +1064,7 @@ pub extern "C" fn hex_encode(
         slice::from_raw_parts_mut(out, need).copy_from_slice(encoded.as_bytes());
     }}
     0
+    }})
 }}
 
 /// Hex-decode `len` ASCII hex bytes at `data` into `out` (must be >= len/2).
@@ -906,6 +1076,7 @@ pub extern "C" fn hex_decode(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {{
+    rig_guard(-127, move || {{
     if out.is_null() {{
         return -2;
     }}
@@ -930,6 +1101,7 @@ pub extern "C" fn hex_decode(
         }}
         Err(_) => -4,
     }}
+    }})
 }}
 "#
     )
@@ -994,13 +1166,14 @@ fn base64_exports() -> Vec<ExportFn> {
 }
 
 fn base64_lib_rs(version: &str) -> String {
+    let guard = rig_guard_src("base64");
     format!(
         r#"//! rig-generated C ABI façade for `base64` (markers + STANDARD encode/decode).
 
 use base64::{{engine::general_purpose::STANDARD, Engine as _}};
 use std::os::raw::c_char;
 use std::slice;
-
+{guard}
 #[no_mangle]
 pub extern "C" fn base64_abi_version() -> u32 {{
     2
@@ -1019,7 +1192,9 @@ pub extern "C" fn base64_name() -> *const c_char {{
 /// Bytes needed to base64-encode `len` input bytes (no NUL).
 #[no_mangle]
 pub extern "C" fn base64_encode_len(len: usize) -> usize {{
+    rig_guard(0, move || {{
     len.saturating_mul(4).div_ceil(3)
+    }})
 }}
 
 /// Base64-encode `len` bytes at `data` into `out` (STANDARD alphabet).
@@ -1031,6 +1206,7 @@ pub extern "C" fn base64_encode(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {{
+    rig_guard(-127, move || {{
     if out.is_null() {{
         return -2;
     }}
@@ -1051,6 +1227,7 @@ pub extern "C" fn base64_encode(
         Ok(_) => 0,
         Err(_) => -3,
     }}
+    }})
 }}
 
 /// Base64-decode `len` ASCII bytes at `data` into `out`.
@@ -1062,6 +1239,7 @@ pub extern "C" fn base64_decode(
     out: *mut u8,
     out_len: usize,
 ) -> i32 {{
+    rig_guard(-127, move || {{
     if out.is_null() {{
         return -2;
     }}
@@ -1078,6 +1256,7 @@ pub extern "C" fn base64_decode(
         Ok(_) => 0,
         Err(_) => -4,
     }}
+    }})
 }}
 "#
     )
@@ -1109,6 +1288,7 @@ fn generic_lib_rs_with_wraps(
         1
     };
     let wraps = surface::emit_rust_wrappers(exports);
+    let guard = rig_guard_src(&safe);
     format!(
         r#"//! rig-generated C ABI façade for `{name}`.
 //! {note}
@@ -1116,9 +1296,9 @@ fn generic_lib_rs_with_wraps(
 
 use std::os::raw::c_char;
 
-#[allow(dead_code, unused_imports)]
-use {safe};
-
+// Link even marker-only dependencies without binding their names over the helpers.
+extern crate {safe} as _;
+{guard}
 /// Façade ABI revision (2 when auto-wrap exports are present).
 #[no_mangle]
 pub extern "C" fn {safe}_abi_version() -> u32 {{
@@ -1185,14 +1365,16 @@ pub fn install_artifacts(artifacts: &ShimArtifacts, target_dir: &Path) -> Result
         let hdr_dest = artifacts
             .out_dir
             .join(artifacts.header.file_name().unwrap());
-        std::fs::copy(&artifacts.header, &hdr_dest)?;
+        if artifacts.header != hdr_dest {
+            std::fs::copy(&artifacts.header, &hdr_dest)?;
+        }
         if let Some(pkg) = artifacts.shim_dir.file_name() {
-            let _ = std::fs::copy(
-                &artifacts.header,
-                artifacts
-                    .out_dir
-                    .join(format!("{}.h", pkg.to_string_lossy())),
-            );
+            let alias = artifacts
+                .out_dir
+                .join(format!("{}.h", pkg.to_string_lossy()));
+            if alias != hdr_dest {
+                std::fs::copy(&artifacts.header, alias)?;
+            }
         }
     }
     Ok(dest)
@@ -1209,7 +1391,6 @@ mod tests {
         assert!(lib.contains("fn sha2_version"));
         assert!(lib.contains("fn sha2_name"));
         assert!(!lib.contains("_rig_version"));
-        assert!(lib.contains("use sha2"));
         let hdr = generic_header("sha2", "sha2_ffi");
         assert!(hdr.contains("sha2_abi_version"));
         assert!(hdr.contains("sha2_name"));
@@ -1219,7 +1400,7 @@ mod tests {
     fn hyphenated_crate_idents() {
         let lib = generic_lib_rs("crypto-common", "0.1.0");
         assert!(lib.contains("fn crypto_common_abi_version"));
-        assert!(lib.contains("use crypto_common"));
+        assert!(lib.contains("extern crate crypto_common"));
     }
 
     #[test]
@@ -1278,6 +1459,201 @@ mod tests {
         let exports = base64_exports();
         assert!(exports.iter().any(|e| e.export_name == "base64_encode"));
         assert!(exports.iter().any(|e| e.export_name == "base64_decode"));
+    }
+
+    #[test]
+    fn upstream_declarations_require_the_actual_c_abi() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'probe'\nversion = '1.0.0'\nedition = '2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            r#"
+#[export_name = "probe_take"] pub extern "C" fn tagged(_: Option<*const u8>) {}
+#[no_mangle] pub extern "C-unwind" fn give() -> Option<*mut u8> { None }
+#[no_mangle] pub extern "C" fn text(_: &str) {}
+#[no_mangle] pub extern "C" fn bytes(_: &[u8]) {}
+#[no_mangle] pub extern "C" fn direct(p: Option<std::ptr::NonNull<u8>>) -> Option<std::ptr::NonNull<u8>> { p }
+pub fn take(p: Option<*const u8>) -> Option<*const u8> { p }
+"#,
+        )
+        .unwrap();
+        let (_, header, _, _) =
+            build_generic_surface("probe", "1.0.0", Some(root), root, "probe_ffi", root, None)
+                .unwrap();
+        for name in ["probe_take(", "give(", "text(", "bytes("] {
+            assert!(!header.contains(name), "{header}");
+        }
+        assert!(header.contains("direct("), "{header}");
+        // The unsuitable upstream symbol still owns probe_take at link time.
+        assert!(header.contains("probe_take_2("), "{header}");
+    }
+
+    #[test]
+    fn auto_wrap_reserves_panic_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'rig'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn guard() {} pub fn last_panic() {} pub fn ok(rig_guard: i32) -> i32 { rig_guard }").unwrap();
+        let (lib, _, exports, _) =
+            build_generic_surface("rig", "1.0.0", Some(root), root, "rig_ffi", root, None).unwrap();
+        assert!(!exports.iter().any(|e| e.export_name == "rig_guard"));
+        assert_eq!(lib.matches("fn rig_last_panic(").count(), 1);
+        assert!(lib.contains("fn rig_ok("));
+        assert!(lib.contains("self::rig_guard("));
+
+        for (symbol, definition) in [
+            (
+                "rig_last_panic",
+                "#[no_mangle] pub extern \"C\" fn rig_last_panic() {}",
+            ),
+            (
+                "rig_version",
+                "#[unsafe(export_name = \"rig_version\")] static VERSION: u8 = 1;",
+            ),
+        ] {
+            std::fs::write(root.join("src/lib.rs"), definition).unwrap();
+            let err =
+                build_generic_surface("rig", "1.0.0", Some(root), root, "rig_ffi", root, None)
+                    .unwrap_err();
+            assert!(err.to_string().contains(symbol), "{err}");
+        }
+    }
+
+    #[test]
+    fn auto_wrap_reserves_macro_linker_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'probe'\nversion = '1.0.0'\nedition = '2021'\n",
+        )
+        .unwrap();
+        let build = |source: &str| {
+            std::fs::write(root.join("src/lib.rs"), source).unwrap();
+            build_generic_surface("probe", "1.0.0", Some(root), root, "probe_ffi", root, None)
+        };
+        let (lib, header, _, _) = build(
+            r#"
+macro_rules! data { ($name:ident) => { #[no_mangle] pub static $name: u8 = 7; }; }
+data!(probe_api_f);
+pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
+"#,
+        )
+        .unwrap();
+        assert!(!lib.contains("fn probe_api_f("));
+        assert!(lib.contains("fn probe_api_f_2() -> u8"));
+        assert!(lib.contains("probe::api::f()"));
+        assert!(header.contains("uint8_t probe_api_f_2(void);"));
+
+        for source in [
+            r#"
+macro_rules! make { () => { #[cfg(any())] #[no_mangle] static probe_version: u8 = 0; }; }
+make!();
+pub fn keep() {}
+"#,
+            r#"
+mod unused { macro_rules! make { () => { #[no_mangle] static probe_version: u8 = 0; }; } }
+macro_rules! make { () => {} }
+make!();
+pub fn keep() {}
+"#,
+        ] {
+            let (lib, header, _, _) = build(source).unwrap();
+            assert!(lib.contains("probe::keep()"));
+            assert!(header.contains("void probe_keep(void);"));
+        }
+
+        let (lib, header, _, _) = build(
+            r#"
+macro_rules! ordinary { ($name:ident) => { const $name: &str = stringify!($name); }; }
+ordinary!(probe_value);
+pub fn read() -> usize { probe_value.len() }
+"#,
+        )
+        .unwrap();
+        assert!(lib.contains("probe::read()"));
+        assert!(header.contains("size_t probe_read(void);"));
+
+        let (lib, header, _, _) = build(
+            r#"
+macro_rules! make { () => {
+    #[no_mangle] fn probe_keep() { assert!(true); println!("ok"); }
+}; }
+make!();
+pub fn keep() {}
+"#,
+        )
+        .unwrap();
+        assert!(lib.contains("probe::keep()"));
+        assert!(header.contains("void probe_keep_2(void);"));
+
+        for (reason, source) in [
+            (
+                "reserved symbol `probe_version`",
+                r#"
+macro_rules! make { () => { #[cfg(feature = "extra")] #[no_mangle] static probe_version: u8 = 0; }; }
+make!();
+pub fn keep() {}
+"#,
+            ),
+            (
+                "reserved symbol `probe_version`",
+                r#"
+mod active { macro_rules! make { () => { #[no_mangle] static probe_version: u8 = 0; }; } make!(); }
+macro_rules! make { () => {} }
+make!();
+pub fn keep() {}
+"#,
+            ),
+            (
+                "reserved symbol `probe_version`",
+                r#"
+macro_rules! marker { () => { #[no_mangle] pub static probe_version: u8 = 7; }; }
+marker!();
+"#,
+            ),
+            (
+                "linker symbols emitted by `data!`",
+                r#"
+macro_rules! data { ($end:literal) => {
+    #[export_name = concat!("probe_", $end)] pub static DATA: u8 = 7;
+}; }
+data!("api_f");
+pub mod api { pub fn f() -> u8 { crate::DATA } }
+"#,
+            ),
+            (
+                "linker symbols emitted by `relay!`",
+                r#"
+macro_rules! data { ($name:ident) => { #[no_mangle] pub static $name: u8 = 7; }; }
+macro_rules! relay { ($mac:ident, $name:ident) => { $mac!($name); }; }
+relay!(data, probe_api_f);
+pub mod api { pub fn f() -> u8 { crate::probe_api_f } }
+"#,
+            ),
+            (
+                "linker symbols emitted by `concat!`",
+                r#"
+#[unsafe(export_name = concat!("probe_", "api_f"))] static DATA: u8 = 7;
+pub mod api { pub fn f() -> u8 { crate::DATA } }
+"#,
+            ),
+        ] {
+            let err = build(source).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
     }
 
     #[test]

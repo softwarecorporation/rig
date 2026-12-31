@@ -5,6 +5,10 @@ use crate::util::{self, edit};
 use anyhow::Result;
 
 pub fn run(_args: &SyncArgs, g: &Globals) -> Result<u8> {
+    crate::manifest::lock::transaction(g.dry_run, || sync(g))
+}
+
+fn sync(g: &Globals) -> Result<u8> {
     let ctx = util::load_ctx(g, true)?;
     if g.dry_run {
         println!("would sync expose + cargo deps from rig.lock / rig.toml");
@@ -34,6 +38,11 @@ pub fn run(_args: &SyncArgs, g: &Globals) -> Result<u8> {
                 )?;
             }
         }
+    }
+    if ctx.host.language == crate::detect::Language::CSharp {
+        expose::registry_host::clear_disabled_csproj(&ctx)?;
+    } else if ctx.host.language == crate::detect::Language::D {
+        expose::registry_host::prune_dub_deps(&ctx)?;
     }
     let outs = expose::resync_all(&ctx)?;
     println!("synced {} expose artifact(s)", outs.len());

@@ -12,8 +12,9 @@ Public copy: describe ABI facts only — never wax / oil / fx / telekinesis.
 |---|---|---|
 | Scalars (`bool`, ints, floats except `f16`/`f128`), `()` | identity | Early-return zero/nullish on niche failure |
 | `*const T` / `*mut T`, `*const ()` / `*mut ()` | raw pointers | |
-| `Option<*T>`, `Option<NonNull<T>>`, `NonNull<T>`, `NonZero*` | nullable / non-null ptr or int | `TypeAdapt::{OptionPtr,OptionNonNull,NonNull,NonZero}` |
-| `extern "C"` / `extern "C-unwind"` `#[no_mangle]` | re-export same name | UpstreamExternC |
+| `Option<*const T>` / `Option<*mut T>` | nullable pointer | `TypeAdapt::OptionPtr` requires a generated wrapper because raw pointers have no null niche |
+| `Option<NonNull<T>>`, `NonNull<T>`, `NonZero*` | nullable / non-null ptr or int | `TypeAdapt::{OptionNonNull,NonNull,NonZero}` |
+| `extern "C"` / `extern "C-unwind"` `#[no_mangle]` | re-export same name | Skip optional raw pointers and Rust slices: the upstream function has no adapter. Its symbol stays reserved. |
 | Plain `pub fn` / `pub const fn` (FFI-safe args) | `{crate}_{fn}` | AutoWrap, façade ABI 2 |
 | `&str` | `const uint8_t *p, size_t p_len` | `TypeAdapt::StrSlice`; UTF-8 checked; null/0 → `""`; invalid UTF-8 → early-return |
 | `&[u8]` | `const uint8_t *p, size_t p_len` | `TypeAdapt::ByteSlice`; null/0 → `&[]` |
@@ -162,7 +163,7 @@ Reasons:
 ### Escape hatches
 
 - Hand enrichment in `shim.rs` for known crates (existing pattern).
-- Rust host ← foreign: equilibrium-ffi `load` stubs (`rust_host.rs`).
+- Rust host ← path/git native libs: `#[link]` + `extern "C"` binders and a `build.rs` link block (`rust_host.rs`, `util/edit.rs`).
 - Expose a **narrow C vtable struct** the crate authors maintain (`repr(C)`
   function pointers) — rig can re-export those as UpstreamExternC when
   `#[no_mangle] extern "C"` exists; it must not invent the vtable.

@@ -19,6 +19,14 @@ pub struct AppCtx {
     pub yes: bool,
 }
 
+pub fn load_project_ctx(globals: &Globals) -> Result<Option<AppCtx>> {
+    let cwd = std::env::current_dir().context("cwd")?;
+    if manifest::find_manifest(&cwd).is_none() {
+        return Ok(None);
+    }
+    load_ctx(globals, true).map(Some)
+}
+
 pub fn load_ctx(globals: &Globals, require_manifest: bool) -> Result<AppCtx> {
     let cwd = std::env::current_dir().context("cwd")?;
     let manifest_path = match manifest::find_manifest(&cwd) {
@@ -46,10 +54,15 @@ pub fn load_ctx(globals: &Globals, require_manifest: bool) -> Result<AppCtx> {
         (Manifest::default(), host)
     };
 
-    let lock = if lock_path.is_file() {
-        Lockfile::load(&lock_path).unwrap_or_default()
-    } else {
-        Lockfile::default()
+    let lock = match Lockfile::load(&lock_path) {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Lockfile::default()
+        }
+        result => result?,
     };
 
     Ok(AppCtx {

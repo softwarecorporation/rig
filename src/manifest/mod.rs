@@ -27,7 +27,7 @@ pub fn find_manifest(start: &Path) -> Option<PathBuf> {
 }
 
 pub fn load_manifest(path: &Path) -> Result<Manifest> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let text = lock::read(path).with_context(|| format!("read {}", path.display()))?;
     let m: Manifest = toml::from_str(&text).context("parse rig.toml")?;
     Ok(m)
 }
@@ -35,7 +35,7 @@ pub fn load_manifest(path: &Path) -> Result<Manifest> {
 pub fn save_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
     let text = toml::to_string_pretty(manifest).context("serialize rig.toml")?;
     let header = "# rig.toml — project-local native dependency manifest\n";
-    std::fs::write(path, format!("{header}{text}"))
+    lock::write(path, format!("{header}{text}"))
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
