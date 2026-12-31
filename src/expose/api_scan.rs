@@ -1023,6 +1023,31 @@ fn macro_bang(token: Option<&TokenTree>) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == '!' && p.spacing() == proc_macro2::Spacing::Alone)
 }
 
+// Only expression macros from the prelude or their standard paths. In
+// particular, `include!` can introduce arbitrary items and is not on this list.
+fn standard_expression_macro(path: &[String]) -> bool {
+    let Some((name, prefix)) = path.split_last() else {
+        return false;
+    };
+    let root = match prefix {
+        [] => "std",
+        [root] => root.as_str(),
+        [global, root] if global == "::" => root.as_str(),
+        _ => return false,
+    };
+    match name.as_str() {
+        "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
+        | "debug_assert_ne" | "cfg" | "column" | "concat" | "env" | "file" | "format_args"
+        | "include_bytes" | "include_str" | "line" | "matches" | "module_path" | "option_env"
+        | "panic" | "stringify" | "todo" | "unimplemented" | "unreachable" | "write"
+        | "writeln" => {
+            matches!(root, "std" | "core")
+        }
+        "dbg" | "eprint" | "eprintln" | "format" | "print" | "println" | "vec" => root == "std",
+        _ => false,
+    }
+}
+
 // For a simple arm, substitute scalar captures so the normal syn visitor can
 // distinguish definitions, cfg scopes and calls in expression position. Leave
 // callbacks, repetitions and other opaque output to the conservative scan.
@@ -1119,12 +1144,21 @@ struct MacroTokens {
     identifiers: BTreeSet<String>,
     literals: BTreeSet<String>,
     calls: BTreeSet<Vec<String>>,
+    imports: bool,
     no_mangle: bool,
     export_name: bool,
     computed: bool,
 }
 
 impl MacroTokens {
+    fn may_link(&self, standard: impl Fn(&[String]) -> bool) -> bool {
+        self.no_mangle
+            || self.export_name
+            || self.computed
+            // An import in opaque tokens can change which macro is called.
+            || self.calls.iter().any(|path| self.imports || !standard(path))
+    }
+
     fn collect(&mut self, tokens: TokenStream, prefix: &str) {
         use proc_macro2::Delimiter;
         let mut dollar = false;
@@ -1157,6 +1191,7 @@ impl MacroTokens {
             let (name, candidates) = match token {
                 TokenTree::Ident(id) => {
                     let name = id.unraw().to_string();
+                    self.imports |= name == "use";
                     self.no_mangle |= name == "no_mangle";
                     self.export_name |= name == "export_name";
                     if macro_bang(tokens.peek()) {
@@ -1292,6 +1327,15 @@ impl MacroLinkage {
         }
         let definite = self.resolve_path(module, path, &mut found);
         (found, definite)
+    }
+
+    fn shadows_standard(&self, scope: &MacroScope, module: &[String], path: &[String]) -> bool {
+        // A block in an isolated expansion can import a rule from the caller's
+        // module tree, which is absent from the local index.
+        !self.resolve(scope, module, path).0.is_empty()
+            || scope.block_imports.iter().any(|(alias, target, _)| {
+                path.first() == Some(alias) && !standard_expression_macro(target)
+            })
     }
 
     fn resolve_path(&self, module: &[String], path: &[String], found: &mut Vec<usize>) -> bool {
@@ -1535,6 +1579,25 @@ impl MacroLinkage {
             let path = lookup.nested.as_deref().unwrap_or(&call.path);
             let args = lookup.nested.is_none().then_some(&call.args);
             let (resolved, _) = self.resolve(&call.scope, &call.module, path);
+            // A generated textual rule is not in the caller's captured scope.
+            // Check the same bindings for the helper and for calls in its body.
+            let textual = |path: &[String], rule: &MacroRule, site: Option<usize>| {
+                let (Some(site), [name]) = (site, path) else {
+                    return false;
+                };
+                let imported = call.scope.block_imports.iter().any(|(alias, target, _)| {
+                    alias == name && matches!(target.as_slice(), [source] if *source == rule.name)
+                });
+                (*name == rule.name || imported)
+                    && self.can_see_generated(&call.scope, &rule.name, site)
+            };
+            let standard = |module: &[String], path: &[String]| {
+                standard_expression_macro(path)
+                    && !self.shadows_standard(&call.scope, module, path)
+                    && !generated
+                        .iter()
+                        .any(|(&id, &(site, _))| textual(path, &self.rules[id], site))
+            };
             let origin = (None, lookup.site);
             let newly_imported = resolved
                 .iter()
@@ -1542,54 +1605,50 @@ impl MacroLinkage {
                 .map(|id| (id, &origin));
             for (&id, &(site, root)) in generated.iter().chain(newly_imported) {
                 let rule = &self.rules[id];
-                if !resolved.contains(&id) {
-                    let (Some(site), [name]) = (site, path) else {
-                        continue;
-                    };
-                    let imported = call.scope.block_imports.iter().any(|(alias, target, _)| {
-                        alias == name
-                            && matches!(target.as_slice(), [source] if *source == rule.name)
-                    });
-                    if (*name != rule.name && !imported)
-                        || !self.can_see_generated(&call.scope, &rule.name, site)
-                    {
-                        continue;
-                    }
+                if !resolved.contains(&id) && !textual(path, rule, site) {
+                    continue;
                 }
-                let output = args.and_then(|a| macro_output(rule.body.clone(), a.clone()));
-                let mut tokens = MacroTokens::default();
-                if let Some(body) = &output {
-                    tokens.collect(body.clone(), prefix);
-                } else {
-                    tokens.collect(rule.body.clone(), prefix);
-                    if let Some(args) = args {
-                        tokens.collect(args.clone(), prefix);
-                    }
-                }
-                let linkage = tokens.no_mangle
-                    || tokens.export_name
-                    || tokens.computed
-                    || !tokens.calls.is_empty();
                 // A linkage token can belong to a disabled item. Check a known
                 // arm in isolation. A late helper can still shadow a signature.
-                if let Some(body) = output
-                    && (linkage || (call.item && !call.scope.in_block))
+                let output = args.and_then(|a| macro_output(rule.body.clone(), a.clone()));
+                let mut local = Self {
+                    bare_imports: self.bare_imports,
+                    ..Self::default()
+                };
+                let mut symbols = ScanReport::default();
+                let linkage = if let Some(body) = &output
+                    && call.visit_output(body.clone(), &mut local, &mut symbols, expanded)
                 {
-                    let mut local = Self {
-                        bare_imports: self.bare_imports,
-                        ..Self::default()
-                    };
-                    let mut symbols = ScanReport::default();
-                    if call.visit_output(body, &mut local, &mut symbols, expanded)
-                        && symbols.unresolved_linker_macro.is_none()
-                        && symbols.upstream_symbols.is_empty()
-                        && local.invocations.is_empty()
-                        && local.scope.last.is_none()
-                        && local.exported.is_empty()
-                    {
-                        continue;
+                    symbols.unresolved_linker_macro.is_some()
+                        || !symbols.upstream_symbols.is_empty()
+                        || local.scope.last.is_some()
+                        || !local.exported.is_empty()
+                        || local.invocations.iter().any(|nested| {
+                            let unshadowed = |path: &[String]| {
+                                standard(&nested.module, path)
+                                    && !local.shadows_standard(&nested.scope, &nested.module, path)
+                            };
+                            if nested.item || !unshadowed(&nested.path) {
+                                return true;
+                            }
+                            // Syn leaves macro arguments opaque. An expression
+                            // like assert!({ ... }) can still contain items.
+                            let mut args = MacroTokens::default();
+                            args.collect(nested.args.clone(), prefix);
+                            args.may_link(unshadowed)
+                        })
+                } else {
+                    let mut tokens = MacroTokens::default();
+                    if let Some(body) = output {
+                        tokens.collect(body, prefix);
+                    } else {
+                        tokens.collect(rule.body.clone(), prefix);
+                        if let Some(args) = args {
+                            tokens.collect(args.clone(), prefix);
+                        }
                     }
-                }
+                    tokens.may_link(|path| standard(&call.module, path))
+                };
                 if linkage {
                     report.unresolved_linker_macro = self.invocations[root].path.last().cloned();
                     return;
@@ -4037,6 +4096,102 @@ define!();
                 [("probe_keep".into(), "probe::keep".into())],
                 "{body}"
             );
+        }
+    }
+
+    fn scan_generated_helper(body: &str, usage: &str) -> ScanReport {
+        let source = format!(
+            r#"
+macro_rules! define {{ () => {{
+    macro_rules! helper {{ () => {{ {body} }}; }}
+}}; }}
+define!();
+{usage}
+pub fn keep() {{}}
+"#
+        );
+        scan_lib("probe", &[("src/lib.rs", &source)])
+    }
+
+    #[test]
+    fn scanner_accepts_standard_expression_macros_in_generated_helpers() {
+        for (body, usage) in [
+            ("stringify!(keep)", "fn run() { let _ = helper!(); }"),
+            ("assert!(true)", "fn run() { helper!(); }"),
+            (
+                r#"println!("{}", stringify!(keep))"#,
+                "fn run() { helper!(); dbg!(helper!()); }",
+            ),
+            (
+                "#[cfg(any())] #[no_mangle] fn probe_keep() {} const _: &str = ::core::stringify!(keep);",
+                "helper!();",
+            ),
+            (
+                "::std::println!()",
+                "macro_rules! println { () => { #[no_mangle] fn probe_keep() {} }; } fn run() { helper!(); }",
+            ),
+        ] {
+            let report = scan_generated_helper(body, usage);
+            assert!(report.unresolved_linker_macro.is_none(), "{body}");
+            assert_eq!(
+                callees(&report),
+                [("probe_keep".into(), "probe::keep".into())],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_rejects_shadowed_expression_macros_in_generated_helpers() {
+        let shadow = "macro_rules! assert { (true) => {{ #[no_mangle] fn probe_keep() {} }}; }";
+        let caller = format!("{shadow} fn run() {{ helper!(); }}");
+        let local = format!("{{ {shadow} assert!(true); }}");
+        let generated = format!(
+            "macro_rules! bind {{ () => {{ {shadow} }} }} bind!(); fn run() {{ dbg!(helper!()); }}"
+        );
+        for (body, usage) in [
+            ("assert!(true)", caller.as_str()),
+            (local.as_str(), "fn run() { helper!(); }"),
+            ("assert!(true)", generated.as_str()),
+            (
+                "{ use crate::user::emit as assert; assert!(true); }",
+                r#"
+mod user {
+    macro_rules! emit { (true) => {{ #[no_mangle] fn probe_keep() {} }}; }
+    pub(crate) use emit;
+}
+fn run() { helper!(); }
+"#,
+            ),
+        ] {
+            let report = scan_generated_helper(body, usage);
+            assert_eq!(
+                report.unresolved_linker_macro.as_deref(),
+                Some("define"),
+                "{usage}"
+            );
+            assert!(report.exports.is_empty(), "{usage}");
+        }
+    }
+
+    #[test]
+    fn scanner_rejects_unknown_calls_and_linkage_in_generated_helpers() {
+        for body in [
+            "unknown!();",
+            r#"include!("items.rs");"#,
+            "fn run() { other::println!(); }",
+            "fn run() { assert!(unknown!()); }",
+            "fn run() { assert!({ use other::check as matches; matches!(true, true) }); }",
+            "fn run() { assert!({ #[no_mangle] fn probe_keep() {} true }); }",
+            "#[unsafe(export_name = stringify!(probe_keep))] fn hidden() {}",
+        ] {
+            let report = scan_generated_helper(body, "helper!();");
+            assert_eq!(
+                report.unresolved_linker_macro.as_deref(),
+                Some("define"),
+                "{body}"
+            );
+            assert!(report.exports.is_empty(), "{body}");
         }
     }
 

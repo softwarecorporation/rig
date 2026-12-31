@@ -75,15 +75,20 @@ struct Declarations {
     explicit_c: bool,
 }
 
+type Guard<'a> = (&'a str, &'a str);
+
 #[derive(Clone)]
-struct Linkage {
+struct Linkage<'a> {
     scopes: Vec<bool>,
+    // A repeated guard can close an optional scope without popping its parent
+    // on the other arm. Keep at most one such pair, not every flag combination.
+    alternative: Option<(Guard<'a>, Vec<bool>)>,
     // None when alternative arms supplied different prefixes for the same statement.
     pending: Option<String>,
 }
 
-impl Linkage {
-    fn join(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+impl<'a> Linkage<'a> {
+    fn join(left: Option<Self>, right: Option<Self>, guard: Option<Guard<'a>>) -> Option<Self> {
         let (mut left, mut right) = match (left, right) {
             (Some(a), Some(b)) => (a, b),
             (a, b) => return a.or(b),
@@ -91,15 +96,36 @@ impl Linkage {
         if left.pending != right.pending {
             left.pending = None;
         }
-        // Align at the next brace to pop. A scope grants C linkage only if
-        // every reachable arm has a C scope at that depth from the top.
-        if left.scopes.len() < right.scopes.len() {
-            std::mem::swap(&mut left.scopes, &mut right.scopes);
+        if left.scopes == right.scopes && left.alternative == right.alternative {
+            return Some(left);
         }
-        for c in left.scopes.iter_mut().rev() {
-            *c &= right.scopes.pop().unwrap_or(false);
+        left.collapse_alternative();
+        right.collapse_alternative();
+        if let Some(guard) = guard
+            && left.scopes.len() != right.scopes.len()
+        {
+            left.alternative = Some((guard, right.scopes));
+        } else {
+            left.intersect_scopes(right.scopes);
         }
         Some(left)
+    }
+
+    fn collapse_alternative(&mut self) {
+        if let Some((_, other)) = self.alternative.take() {
+            self.intersect_scopes(other);
+        }
+    }
+
+    fn intersect_scopes(&mut self, mut other: Vec<bool>) {
+        // Align at the next brace to pop. A scope grants C linkage only if
+        // every reachable arm has a C scope at that depth from the top.
+        if self.scopes.len() < other.len() {
+            std::mem::swap(&mut self.scopes, &mut other);
+        }
+        for c in self.scopes.iter_mut().rev() {
+            *c &= other.pop().unwrap_or(false);
+        }
     }
 
     fn scan_line(&mut self, line: &str, cpp: bool, out: &mut Declarations) {
@@ -122,15 +148,21 @@ impl Linkage {
             // Other braces (e.g. function bodies and classes) are not export scopes.
             let pending = self.pending.get_or_insert_default();
             let head = pending.as_str();
+            let mut stacks = std::iter::once(&mut self.scopes)
+                .chain(self.alternative.as_mut().map(|(_, scopes)| scopes));
             if part.ends_with('{') {
                 let namespace = head.strip_prefix("inline ").unwrap_or(head);
-                let inherited =
-                    namespace.starts_with("namespace ") && self.scopes.last() == Some(&true);
-                self.scopes.push(head == "extern \"C\"" || inherited);
+                for scopes in stacks {
+                    let inherited =
+                        namespace.starts_with("namespace ") && scopes.last() == Some(&true);
+                    scopes.push(head == "extern \"C\"" || inherited);
+                }
             } else if part.ends_with('}') {
-                self.scopes.pop();
+                for scopes in stacks {
+                    scopes.pop();
+                }
             } else {
-                let in_c = self.scopes.last().copied().unwrap_or(!cpp);
+                let in_c = stacks.all(|scopes| scopes.last().copied().unwrap_or(!cpp));
                 let prototype = head.strip_prefix("extern \"C\"").or(in_c.then_some(head));
                 if let Some(export) = prototype.and_then(parse_prototype_line) {
                     out.exports.push(export);
@@ -146,6 +178,7 @@ fn active_declarations(masked: &str, cpp: bool) -> Declarations {
     let mut branches = Vec::new();
     let mut active = Some(Linkage {
         scopes: Vec::new(),
+        alternative: None,
         pending: Some(String::new()),
     });
     for line in masked.lines() {
@@ -161,24 +194,38 @@ fn active_declarations(masked: &str, cpp: bool) -> Declarations {
                 .find(|c: char| !c.is_ascii_alphabetic())
                 .unwrap_or(directive.len()),
         );
+        let key = (kind, expr.trim());
+        let skipped_scopes = active
+            .as_mut()
+            .and_then(|state| state.alternative.take_if(|(guard, _)| *guard == key));
         // Each conditional keeps just its entry state and the joined exits,
         // rather than enumerating combinations of unknown feature flags.
-        let (mut remaining, merged) = match kind {
-            "if" | "ifdef" | "ifndef" => (active, None),
+        let (mut remaining, merged, guard) = match kind {
+            "if" | "ifdef" | "ifndef" => (active, None, Some(key)),
             "elif" | "else" | "endif" => {
-                let Some((remaining, merged)) = branches.pop() else {
+                let Some((remaining, merged, guard)) = branches.pop() else {
                     continue;
                 };
-                (remaining, Linkage::join(merged, active))
+                let guard = if kind == "elif" { None } else { guard };
+                (remaining, Linkage::join(merged, active, guard), guard)
             }
-            _ => continue,
+            _ => {
+                // A definition or include inside an arm may change its guard.
+                if let Some(state) = &mut active {
+                    state.collapse_alternative();
+                }
+                for (_, _, guard) in &mut branches {
+                    *guard = None;
+                }
+                continue;
+            }
         };
         if kind == "endif" {
             // Without an exhaustive arm, the entire group may have been skipped.
-            active = Linkage::join(merged, remaining);
+            active = Linkage::join(merged, remaining, guard);
             continue;
         }
-        let condition = match (kind, expr.trim()) {
+        let condition = match key {
             ("else", _) => Some(true),
             ("ifdef", "__cplusplus")
             | ("if" | "elif", "__cplusplus" | "defined(__cplusplus)" | "defined __cplusplus") => {
@@ -199,7 +246,10 @@ fn active_declarations(masked: &str, cpp: bool) -> Declarations {
             Some(false) => None,
             None => remaining.clone(),
         };
-        branches.push((remaining, merged));
+        if let (Some(skipped), Some((_, scopes))) = (&mut remaining, skipped_scopes) {
+            skipped.scopes = scopes;
+        }
+        branches.push((remaining, merged, guard));
     }
     out
 }
@@ -377,6 +427,13 @@ fn parse_c_params(args_raw: &str) -> Option<Vec<Param>> {
             (parse_c_type(ty)?, n.to_string())
         };
         let name = match name.as_str() {
+            // A trailing top-level qualifier doesn't change the parameter ABI.
+            "const" | "volatile" | "restrict" => format!("arg{idx}"),
+            // Never salvage an unsupported type by treating its last word as a name.
+            "void" | "bool" | "_Bool" | "char" | "short" | "int" | "long" | "float" | "double"
+            | "signed" | "unsigned" | "_Complex" | "_Imaginary" | "_Atomic" | "__int128" => {
+                return None;
+            }
             "type" | "in" | "out" | "string" | "mod" | "fn" | "let" | "pub" => format!("{name}_"),
             _ => name,
         };
@@ -623,6 +680,72 @@ mod tests {
     }
 
     #[test]
+    fn optional_namespace_preserves_enclosing_c_linkage() {
+        for body in ["int inside(void);", "#if OTHER\nint inside(void);\n#endif"] {
+            let exports = scan_header_text(&format!(
+                r#"
+                extern "C" {{
+                #if FEATURE
+                namespace api {{
+                #endif
+                {body}
+                #if FEATURE
+                }}
+                #endif
+                int after(void);
+                }}
+                int cpp_only(void);
+                "#,
+            ));
+            let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+            assert_eq!(names, ["inside", "after"], "{body}");
+        }
+    }
+
+    #[test]
+    fn unconditional_close_after_optional_namespace_can_end_c_linkage() {
+        let exports = scan_header_text(
+            r#"
+            extern "C" {
+            #if FEATURE
+            namespace api {
+            #endif
+            int inside(void);
+            }
+            int uncertain(void);
+            #if FEATURE
+            }
+            #endif
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["inside"]);
+    }
+
+    #[test]
+    fn redefined_guard_cannot_prove_c_linkage() {
+        let exports = scan_header_text(
+            r#"
+            #ifdef FEATURE
+            extern "C" {
+            #else
+            #define FEATURE
+            #define NO_BLOCK
+            #endif
+            #ifdef FEATURE
+            int uncertain(void);
+            #endif
+            #ifndef NO_BLOCK
+            }
+            #endif
+            extern "C" int after(void);
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["after"]);
+    }
+
+    #[test]
     fn conditional_linkage_equivalent_arms_open_only_one_scope() {
         let exports = scan_header_text(
             r#"
@@ -756,6 +879,32 @@ mod tests {
             let header = format!("extern \"C\"{spacing}{{\nint add(int a, int b);\n}}");
             assert_eq!(scan_header_text(&header)[0].export_name, "add");
         }
+    }
+
+    #[test]
+    fn unsupported_type_specifiers_are_not_parameter_names() {
+        for param in [
+            "long double",
+            "long double x",
+            "double _Complex",
+            "unsigned __int128",
+            "long unsigned",
+            "char unsigned",
+        ] {
+            let header = format!(r#"extern "C" {{ int f({param}); }}"#);
+            assert!(scan_header_text(&header).is_empty(), "{param}");
+        }
+    }
+
+    #[test]
+    fn named_and_const_qualified_parameters_keep_their_types() {
+        let exports = scan_header_text(r#"extern "C" { int f(long long x, int const); }"#);
+        let params: Vec<_> = exports[0]
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), &p.ty))
+            .collect();
+        assert_eq!(params, [("x", &FfiType::I64), ("arg1", &FfiType::I32)]);
     }
 
     #[test]
