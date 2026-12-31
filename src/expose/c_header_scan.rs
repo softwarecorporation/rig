@@ -12,35 +12,14 @@ pub fn scan_header_text(text: &str) -> Vec<ExportFn> {
 }
 
 fn scan_declarations(text: &str, cpp: Option<bool>) -> Vec<ExportFn> {
-    let mut out = Vec::new();
-    let declarations = active_declarations(text, cpp);
-    let cpp = cpp.unwrap_or_else(|| declarations.contains("extern \"C\""));
-    // C++ linkage specs: `extern "C" {` … `}` blocks and `extern "C" int f(void);`.
-    // Other braces (e.g. function bodies and classes) are not export scopes.
-    let mut scopes = Vec::new();
-    for part in declarations.split_inclusive(['{', '}', ';']) {
-        if let Some(head) = part.strip_suffix('{') {
-            let head = head.trim();
-            let namespace = head.strip_prefix("inline ").unwrap_or(head);
-            let inherited = namespace.starts_with("namespace ") && scopes.last() == Some(&true);
-            scopes.push(head == "extern \"C\"" || inherited);
-        } else if part.ends_with('}') {
-            scopes.pop();
-        } else if let Some(stmt) = part.strip_suffix(';') {
-            let stmt = stmt.trim();
-            let prototype = if let Some(rest) = stmt.strip_prefix("extern \"C\"") {
-                rest.trim_start()
-            } else if scopes.last().copied().unwrap_or(!cpp) {
-                stmt
-            } else {
-                continue;
-            };
-            if let Some(export) = parse_prototype_line(prototype) {
-                out.push(export);
-            }
-        }
+    let masked = mask_comments_and_literals(text);
+    // Infer the language only from reachable linkage specs. Resolve __cplusplus
+    // consistently for both halves of a guarded extern block in either pass.
+    let mut declarations = active_declarations(&masked, cpp.unwrap_or(true));
+    if cpp.is_none() && !declarations.explicit_c {
+        declarations = active_declarations(&masked, false);
     }
-    out
+    declarations.exports
 }
 
 pub fn scan_headers(paths: &[PathBuf]) -> Vec<ExportFn> {
@@ -90,15 +69,89 @@ fn unambiguous_exports(exports: Vec<ExportFn>) -> Vec<ExportFn> {
     out.into_iter().flatten().collect()
 }
 
-fn active_declarations(text: &str, cpp: Option<bool>) -> String {
-    let masked = mask_comments_and_literals(text);
-    let mut words = Vec::new();
+#[derive(Default)]
+struct Declarations {
+    exports: Vec<ExportFn>,
+    explicit_c: bool,
+}
+
+#[derive(Clone)]
+struct Linkage {
+    scopes: Vec<bool>,
+    // None when alternative arms supplied different prefixes for the same statement.
+    pending: Option<String>,
+}
+
+impl Linkage {
+    fn join(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        let (mut left, mut right) = match (left, right) {
+            (Some(a), Some(b)) => (a, b),
+            (a, b) => return a.or(b),
+        };
+        if left.pending != right.pending {
+            left.pending = None;
+        }
+        // Align at the next brace to pop. A scope grants C linkage only if
+        // every reachable arm has a C scope at that depth from the top.
+        if left.scopes.len() < right.scopes.len() {
+            std::mem::swap(&mut left.scopes, &mut right.scopes);
+        }
+        for c in left.scopes.iter_mut().rev() {
+            *c &= right.scopes.pop().unwrap_or(false);
+        }
+        Some(left)
+    }
+
+    fn scan_line(&mut self, line: &str, cpp: bool, out: &mut Declarations) {
+        for part in line.split_inclusive(['{', '}', ';']) {
+            let text = part.trim_end_matches(['{', '}', ';']);
+            if let Some(pending) = &mut self.pending {
+                for word in text.split_whitespace() {
+                    if !pending.is_empty() {
+                        pending.push(' ');
+                    }
+                    pending.push_str(word);
+                }
+                out.explicit_c |= pending.starts_with("extern \"C\"");
+            }
+            if text.len() == part.len() {
+                continue;
+            }
+
+            // C++ linkage specs: `extern "C" {` … `}` blocks and `extern "C" int f(void);`.
+            // Other braces (e.g. function bodies and classes) are not export scopes.
+            let pending = self.pending.get_or_insert_default();
+            let head = pending.as_str();
+            if part.ends_with('{') {
+                let namespace = head.strip_prefix("inline ").unwrap_or(head);
+                let inherited =
+                    namespace.starts_with("namespace ") && self.scopes.last() == Some(&true);
+                self.scopes.push(head == "extern \"C\"" || inherited);
+            } else if part.ends_with('}') {
+                self.scopes.pop();
+            } else {
+                let in_c = self.scopes.last().copied().unwrap_or(!cpp);
+                let prototype = head.strip_prefix("extern \"C\"").or(in_c.then_some(head));
+                if let Some(export) = prototype.and_then(parse_prototype_line) {
+                    out.exports.push(export);
+                }
+            }
+            pending.clear();
+        }
+    }
+}
+
+fn active_declarations(masked: &str, cpp: bool) -> Declarations {
+    let mut out = Declarations::default();
     let mut branches = Vec::new();
-    let mut active = true;
+    let mut active = Some(Linkage {
+        scopes: Vec::new(),
+        pending: Some(String::new()),
+    });
     for line in masked.lines() {
         let Some(directive) = line.trim_start().strip_prefix('#') else {
-            if active {
-                words.extend(line.split_whitespace());
+            if let Some(linkage) = &mut active {
+                linkage.scan_line(line, cpp, &mut out);
             }
             continue;
         };
@@ -108,28 +161,31 @@ fn active_declarations(text: &str, cpp: Option<bool>) -> String {
                 .find(|c: char| !c.is_ascii_alphabetic())
                 .unwrap_or(directive.len()),
         );
-        match kind {
-            "if" | "ifdef" | "ifndef" => branches.push((active, active)),
-            "elif" | "else" => {}
-            "endif" => {
-                if let Some((parent, _)) = branches.pop() {
-                    active = parent;
-                }
-                continue;
+        // Each conditional keeps just its entry state and the joined exits,
+        // rather than enumerating combinations of unknown feature flags.
+        let (mut remaining, merged) = match kind {
+            "if" | "ifdef" | "ifndef" => (active, None),
+            "elif" | "else" | "endif" => {
+                let Some((remaining, merged)) = branches.pop() else {
+                    continue;
+                };
+                (remaining, Linkage::join(merged, active))
             }
             _ => continue,
-        }
-
-        // An unknown condition leaves both this arm and later alternatives possible.
-        let Some((_, remaining)) = branches.last_mut() else {
-            continue;
         };
+        if kind == "endif" {
+            // Without an exhaustive arm, the entire group may have been skipped.
+            active = Linkage::join(merged, remaining);
+            continue;
+        }
         let condition = match (kind, expr.trim()) {
             ("else", _) => Some(true),
-            ("ifdef", "__cplusplus") | ("if" | "elif", "__cplusplus" | "defined(__cplusplus)") => {
-                cpp
+            ("ifdef", "__cplusplus")
+            | ("if" | "elif", "__cplusplus" | "defined(__cplusplus)" | "defined __cplusplus") => {
+                Some(cpp)
             }
-            ("ifndef", "__cplusplus") | ("if" | "elif", "!defined(__cplusplus)") => cpp.map(|v| !v),
+            ("ifndef", "__cplusplus")
+            | ("if" | "elif", "!defined(__cplusplus)" | "!defined __cplusplus") => Some(!cpp),
             ("if" | "elif", value) => value
                 .trim_matches(['(', ')', ' ', '\t'])
                 .parse::<u64>()
@@ -137,10 +193,15 @@ fn active_declarations(text: &str, cpp: Option<bool>) -> String {
                 .map(|n| n != 0),
             _ => None,
         };
-        active = *remaining && condition != Some(false);
-        *remaining &= condition != Some(true);
+        // An unknown condition leaves both this arm and later alternatives possible.
+        active = match condition {
+            Some(true) => remaining.take(),
+            Some(false) => None,
+            None => remaining.clone(),
+        };
+        branches.push((remaining, merged));
     }
-    words.join(" ")
+    out
 }
 
 fn mask_comments_and_literals(text: &str) -> String {
@@ -508,6 +569,133 @@ mod tests {
         );
         let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
         assert_eq!(names, ["stable", "after"]);
+    }
+
+    #[test]
+    fn conditional_linkage_withholds_the_shared_prototype() {
+        let exports = scan_header_text(
+            r#"
+            extern "C" int before(void);
+            #if FEATURE
+            extern "C++" {
+            #else
+            extern "C" {
+            #endif
+            int api(int x);
+            #if FEATURE
+            }
+            #else
+            }
+            #endif
+            extern "C" int after(void);
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["before", "after"]);
+    }
+
+    #[test]
+    fn conditional_linkage_restores_the_enclosing_c_scope() {
+        let exports = scan_header_text(
+            r#"
+            #if defined(__cplusplus)
+            extern "C" {
+            #endif
+            int before(void);
+            #if FEATURE
+            namespace api {
+            #elif OTHER
+            extern "C++" {
+            #else
+            extern "C" {
+            #endif
+            int uncertain(void);
+            }
+            int after(void);
+            #ifdef __cplusplus
+            }
+            #endif
+            int cpp_only(void);
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["before", "after"]);
+    }
+
+    #[test]
+    fn conditional_linkage_equivalent_arms_open_only_one_scope() {
+        let exports = scan_header_text(
+            r#"
+            #if FEATURE
+            extern "C" {
+            #else
+            int branch_cpp_only(void);
+            extern "C" {
+            #endif
+            int shared(void);
+            }
+            int cpp_only(void);
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["shared"]);
+    }
+
+    #[test]
+    fn conditional_linkage_honors_the_selected_header_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("api.h")];
+        std::fs::write(
+            &paths[0],
+            r#"
+            #if defined __cplusplus
+            extern "C" {
+            #else
+            int c_only(void);
+            #endif
+            int shared(void);
+            #ifdef __cplusplus
+            }
+            #endif
+            int plain(void);
+            "#,
+        )
+        .unwrap();
+        for (language, expected) in [
+            ("cpp", &["shared"][..]),
+            ("c", &["c_only", "shared", "plain"][..]),
+        ] {
+            let exports = scan_headers_for(&paths, language);
+            let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+            assert_eq!(names, expected, "{language}");
+        }
+    }
+
+    #[test]
+    fn conditional_linkage_accounts_for_an_implicit_else_and_split_prefixes() {
+        let exports = scan_header_text(
+            r#"
+            #if FEATURE
+            extern "C" {
+            #endif
+            int uncertain_block(void);
+            #if FEATURE
+            }
+            #endif
+            #if OTHER
+            extern "C"
+            #endif
+            int uncertain_single(void);
+            #if FEATURE
+            extern "C"
+            #else
+            extern "C"
+            #endif
+            int shared(void);
+            "#,
+        );
+        let names: Vec<_> = exports.iter().map(|e| e.export_name.as_str()).collect();
+        assert_eq!(names, ["shared"]);
     }
 
     #[test]

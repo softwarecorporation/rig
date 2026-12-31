@@ -517,7 +517,11 @@ pub(crate) fn remove_artifacts(
 ) -> Result<()> {
     match (ctx.host.language, ecosystem) {
         (Language::CSharp, "csharp") => {
-            registry_host::sync_csproj(ctx)?;
+            if !ctx.manifest.expose.enabled || removed.get(name).is_some_and(|dep| !dep.expose) {
+                registry_host::clear_disabled_csproj(ctx)?;
+            } else {
+                registry_host::sync_csproj(ctx)?;
+            }
         }
         (Language::D, "d") => registry_host::remove_dub_dep(&ctx.root, name)?,
         (Language::Rust, _) => crate::util::edit::unpatch_build_rs_link(&ctx.root, name)?,

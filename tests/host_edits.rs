@@ -42,6 +42,46 @@ fn disabled_csharp_sync_only_needs_an_unambiguous_project_for_existing_reference
 }
 
 #[test]
+fn removing_a_disabled_csharp_pin_only_needs_a_project_for_managed_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = root.join("rig.toml");
+    let pin = "[host]\nlanguage='csharp'\n[dependencies.Lib]\necosystem='csharp'\nversion='1.0'\n";
+    let disabled = format!("{pin}expose=false\n");
+    let app = root.join("App.csproj");
+    let tests = root.join("Tests.csproj");
+    for projects in [false, true] {
+        if projects {
+            fs::write(&app, "<Project/>").unwrap();
+            fs::write(&tests, "<Project/>").unwrap();
+        }
+        fs::write(&manifest, &disabled).unwrap();
+        rig(root).arg("sync").assert().success();
+        rig(root).args(["rm", "Lib"]).assert().success();
+        assert!(!fs::read_to_string(&manifest).unwrap().contains("Lib"));
+    }
+    assert_eq!(fs::read_to_string(&tests).unwrap(), "<Project/>");
+    assert_eq!(fs::read_to_string(&app).unwrap(), "<Project/>");
+
+    fs::write(
+        &manifest,
+        pin.replace("[host]", "[host]\nmanifest='App.csproj'"),
+    )
+    .unwrap();
+    rig(root).arg("sync").assert().success();
+    let managed = fs::read_to_string(&app).unwrap();
+    assert!(managed.contains("PackageReference"));
+    fs::write(&manifest, &disabled).unwrap();
+    rig(root)
+        .args(["rm", "Lib"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("[host].manifest"));
+    assert_eq!(fs::read_to_string(manifest).unwrap(), disabled);
+    assert_eq!(fs::read_to_string(app).unwrap(), managed);
+}
+
+#[test]
 fn removing_a_batch_does_not_resolve_another_removed_project() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
